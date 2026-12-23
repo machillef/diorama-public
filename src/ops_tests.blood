@@ -180,6 +180,30 @@ test "a fall runs down without a pause, and a rock in it stays still" {
     }
 }
 
+test "the exported rows of a tall fall keep running to its foot" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/a.png", scene_png())?
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"stage\":\"/w/tall.json\",\"image\":\"/w/a.png\",\"size\":[1600,800],\"unit\":[16,24]}"))?
+        let _ = edit_with(mut s, "{\"do\":\"set\",\"water\":{\"seeds\":[[820,120]]}},{\"do\":\"put\",\"kind\":\"fall\",\"id\":\"f\",\"points\":[[820,20],[820,780]],\"width\":100}")?
+        assert s.scene is .Some(_)
+        if s.scene is .Some(scene) {
+            assert scene.flow is .Some(_)
+            if scene.flow is .Some(f) {
+                let sheet = water_sheet(f, scene.stage.size)
+                for y in 20..340 {
+                    let p = pt(328.5 * 2.5, (y.to_f64() + 0.5) * 800.0 / 360.0)
+                    let row = sheet.pixels[(y * 2560 + 1280 + 328) * 4 + 1].to_f64() / 255.0 * 256.0 - 32.0
+                    let off = (row - f.place(p).2 + 128.0).rem_euclid(256.0) - 128.0
+                    assert off.abs() < 1.0
+                }
+                assert f.place(pt(820.0, 760.0)).2 > 400.0
+            }
+        }
+    }
+}
+
 test "exports refuse faults and write what a game needs" {
     provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let s = ready()?

@@ -56,13 +56,19 @@ pub fn claim(mut wet: Mask, s: Soft, f: Fall, st: Stage) {
     let sure = water.len().to_f64() * 3.0 < all * 0.15 || bank.len() == 0
     for i in ask {
         let c = s.cell(i)
-        let to_water: f64 = 1.0e9
-        for one in water { to_water = to_water.min(c.gap(one)) }
-        let to_bank: f64 = 1.0e9
-        for one in bank { to_bank = to_bank.min(c.gap(one)) }
+        let to_water = closest(c, water)
+        let to_bank = closest(c, bank)
         // Whatever is paler than the water and has no warm colour is its foam, even beside snow.
         if sure || to_water <= to_bank || (c.r > mean + 15.0 && c.g < 6.0 && c.b < 12.0) { wet.px[i] = 255 }
     }
+}
+
+/// The gap to the most similar of the samples. A large fall has far more of them than it needs, so skip evenly.
+priv fn closest(c: Rgb, samples: [Rgb]) -> f64 {
+    let best: f64 = 1.0e9
+    let skip = samples.len() / 1200 + 1
+    for k in 0..(samples.len() + skip - 1) / skip { best = best.min(c.gap(samples[k * skip])) }
+    best
 }
 
 /// Comb the marks of one fall into an endless band: its height again and again, each time mirrored and moved a
