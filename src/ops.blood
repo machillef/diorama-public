@@ -1,0 +1,292 @@
+/// Every command, once. The CLI and the MCP server both call `run` and add nothing of their own.
+namespace diorama
+
+/// What stays in memory between calls. The stage file on disk is always the truth.
+pub struct Session { pub scene: Option<Scene>, pub findings: Vec<Finding>, pub checked: str, pub path: str }
+pub fn Session.new() -> Session { Session { scene: .None, findings: [], checked: "", path: "" } }
+
+/// A command's answer: data, and at most one picture.
+pub struct Reply { pub data: std.json.Value, pub picture: Option<Canvas> }
+
+/// Run a command and save its picture where `out` says.
+pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let reply = perform(mut s, name, args)?
+    let out = word(args, "out")
+    if out != "" && name != "export" {
+        if reply.picture is .Some(shot) { save(out, encode(shot, !out.ends_with(".png"))?)? }
+        reply.data = with(reply.data, "picture", text(out))
+    }
+    reply
+}
+pub fn encode(c: Canvas, small: bool) -> Vec<u8> fails { Fault } {
+    try { if small { image.jpeg_encode(c.img, 86)? } else { image.png_encode(c.img)? } } catch { _ => fail Fault { code: "bad_image", says: "cannot encode the picture" } }
+}
+
+priv fn perform(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    fits(args, tool(name)?.args, name)?
+    if name == "guide" { return Reply { data: obj().put("guide", text(plain(GUIDE))).done(), picture: .None } }
+    let path = word(args, "stage")
+    if path == "" { path = s.path.clone() }
+    if path == "" { fail Fault { code: "bad_argument", says: "$name: \"stage\" is missing", hint: "Give the path of the stage file, or open one first." } }
+    let before = if s.path == path { s.checked.clone() } else { "" }
+    // Opening reads everything again: the painting or the cast may have changed under the same name.
+    if name == "open" { s.scene = .None; s.checked = "" }
+    if name == "undo" || name == "edit" || (name == "open" && word(args, "image") != "") { return alone(mut s, path, name, args)? }
+    let scene = enter(mut s, path)?
+    let moved = before != "" && before != scene.rev
+    let reply = match name {
+        n if n == "open" => summary(s, scene)
+        n if n == "look" => look(scene, args)?
+        n if n == "check" => report(s, args)
+        n if n == "probe" => probe(scene, args)?
+        _ => export(scene, s.findings, args)?
+    }
+    if moved { reply.data = with(reply.data, "changed_elsewhere", flag(true)) }
+    s.scene = .Some(scene)
+    move reply
+}
+
+/// Take the scene out of the session, brought up to date with the file, and its findings too.
+priv fn enter(mut s: Session, path: str) -> Scene needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let old = std.mem.replace(mut s.scene, .None)
+    let scene = load(path, move old)?
+    settle(mut s, scene)
+    scene
+}
+priv fn settle(mut s: Session, scene: Scene) {
+    if s.checked != scene.rev || s.path != scene.path { s.findings = check(scene) }
+    s.checked = scene.rev.clone()
+    s.path = scene.path.clone()
+}
+
+pub fn save(path: str, body: [u8]) needs { std.sys.Fs } fails { Fault } {
+    try {
+        let dir = std.path.parent(path) ?? ""
+        if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(path, body)?
+    } catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "cannot write $path" } }
+}
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
+/// The file name without its folder and extension.
+pub fn stem(path: str) -> str {
+    let name = tail_of(path, "/")
+    name[0..name.rfind(".") ?? name.len()].clone()
+}
+/// What follows the last `mark`, or all of it.
+pub fn tail_of(words: str, mark: str) -> str {
+    let parts = [p.clone() for p in words.split(mark)]
+    parts[parts.len() - 1].clone()
+}
+
+priv fn create(path: str, args: std.json.Value) needs { std.sys.Fs } fails { Fault } {
+    if exists(path) { fail Fault { code: "stage_exists", says: "$path already exists", hint: "Leave out image to open it, or pick another file name." } }
+    let img = read_image(word(args, "image"))?
+    let size = if at(args, "size").is_null() { pt(1920.0, (1920.0 * img.h.to_f64() / img.w.to_f64()).round()) } else { to_pt(at(args, "size"), "size")? }
+    let name = word(args, "name")
+    let doc = obj().put("diorama", count(1)).put("name", text(if name == "" { stem(path) } else { name }))
+        .put("image", text(relative(std.path.parent(path) ?? "", word(args, "image")))).put("size", size.json())
+        .put("unit", if at(args, "unit").is_null() { pt(44.0, 62.0).json() } else { at(args, "unit") }).done()
+    let _ = read_stage(doc)?
+    save(path, pretty(doc))?
+}
+
+/// `file` as seen from the folder `dir`. Both are absolute or both start at the working directory.
+priv fn relative(dir: str, file: str) -> str needs { std.sys.Fs } {
+    let from = (try { std.sys.Fs.resolve(if dir == "" { "." } else { dir })? } catch { std.sys.IoError { .. } => dir.clone() })
+    let to = (try { std.sys.Fs.resolve(file)? } catch { std.sys.IoError { .. } => file.clone() })
+    let a = [p.clone() for p in from.split("/")]
+    let b = [p.clone() for p in to.split("/")]
+    let same: u64 = 0
+    while same < a.len() && same + 1 < b.len() && a[same] == b[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..a.len() { out.push("..") }
+    for i in same..b.len() { out.push(b[i].clone()) }
+    std.text.join(out, "/")
+}
+
+priv fn summary(s: Session, scene: Scene) -> Reply needs { std.tasks.Tasks } {
+    let st = scene.stage
+    let layers: Vec<std.json.Value> = []
+    for l in st.layers {
+        layers.push(obj().put("id", text(l.id)).put("order", text(order_word(l.kind))).put("box", bounds(l.outline).json()).done())
+    }
+    let paths = [obj().put("id", text(p.id)).put("length", num(length(p.points).round())).put("from", p.points[0].json()).put("to", p.points[p.points.len() - 1].json()).done() for p in st.paths]
+    let data = obj().put("stage", text(scene.path)).put("rev", text(scene.rev)).put("name", text(st.name)).put("size", st.size.json())
+        .put("picture_pixels", list([count(scene.art.img.w.to_u64()), count(scene.art.img.h.to_u64())])).put("unit", st.unit.json())
+        .put("units", list([text(u.id) for u in scene.cast.units]))
+        .put("paths", list(paths)).put("layers", list(layers))
+        .put("sites", list([obj().put("id", text(x.id)).put("at", x.at.json()).done() for x in st.sites]))
+        .put("decks", list([text(x.id) for x in st.ground.add]))
+        .put("water", obj().put("streams", list([text(x.id) for x in st.streams])).put("falls", list([text(x.id) for x in st.falls])).done())
+        .put("faults", tally(s.findings)).done()
+    let all = Box { x0: 0.0, y0: 0.0, x1: st.size.x, y1: st.size.y }
+    let view = Look { box: all, zoom: zoom_for(all, 1), time: 0.0, grid: nice_grid(st.size.x), show: ["paths", "sites", "anchors"], walkers: [], pads: true, towers: false, still: false }
+    Reply { data, picture: .Some(picture(scene, view)) }
+}
+
+pub fn tally(findings: [Finding]) -> std.json.Value {
+    let e: u64 = 0
+    let w: u64 = 0
+    let n: u64 = 0
+    for f in findings { if f.level == "error" { e += 1 } else if f.level == "warning" { w += 1 } else { n += 1 } }
+    obj().put("errors", count(e)).put("warnings", count(w)).put("notes", count(n)).done()
+}
+
+priv fn report(s: Session, args: std.json.Value) -> Reply {
+    let only = word(args, "item")
+    Reply { data: obj().put("rev", text(s.checked)).put("counts", tally(s.findings)).put("faults", list([f.json() for f in s.findings if only == "" || f.item == only])).done(), picture: .None }
+}
+
+/// A zoom that keeps a picture readable for a model: about 1500 pixels on its long side.
+priv fn zoom_for(box: Box, tiles: u64) -> f64 {
+    let room = if tiles <= 1 { pt(1500.0, 1100.0) } else if tiles <= 2 { pt(750.0, 1000.0) } else { pt(500.0, 480.0) }
+    (room.x / box.w()).min(room.y / box.h()).min(6.0)
+}
+
+priv fn clamp_box(b: Box, size: Pt) -> Box {
+    Box { x0: b.x0.max(0.0).floor(), y0: b.y0.max(0.0).floor(), x1: b.x1.min(size.x).ceil(), y1: b.y1.min(size.y).ceil() }
+}
+
+/// Where an item is, from words such as "layer portal".
+priv fn item_box(st: Stage, item: str) -> Box fails { Fault } {
+    let gap = item.find(" ") ?? 0
+    let kind = item[0..gap]
+    let id = item[if gap > 0 { gap + 1 } else { 0 }..]
+    let far = Fault { code: "no_item", says: "there is no \"$item\" in this stage", hint: "Name a kind and an id, such as \"layer portal\". open lists them." }
+    if kind == "path" { for x in st.paths { if x.id == id { return bounds(x.points) } } }
+    if kind == "layer" { for x in st.layers { if x.id == id { return bounds(x.outline) } } }
+    if kind == "site" { for x in st.sites { if x.id == id { return bounds([x.at]).grow(x.size.x * 0.6) } } }
+    if kind == "anchor" { for x in st.anchors { if x.id == id { return bounds([x.at]).grow(60.0) } } }
+    if kind == "deck" { for x in st.ground.add { if x.id == id { return bounds(x.outline) } } }
+    if kind == "hole" { for x in st.ground.cut { if x.id == id { return bounds(x.outline) } } }
+    if kind == "basin" { for x in st.water.within { if x.id == id { return bounds(x.outline) } } }
+    if kind == "pool" { for x in st.water.add { if x.id == id { return bounds(x.outline) } } }
+    if kind == "rock" { for x in st.water.cut { if x.id == id { return bounds(x.outline) } } }
+    if kind == "stream" { for x in st.streams { if x.id == id { return bounds(x.points) } } }
+    if kind == "fall" { for x in st.falls { if x.id == id { return bounds(x.points).grow(x.width / 2.0) } } }
+    if item == "ground" || item == "water" || item == "stage" { return Box { x0: 0.0, y0: 0.0, x1: st.size.x, y1: st.size.y } }
+    fail far
+}
+
+priv fn truth(v: std.json.Value, key: str) -> bool { at(v, key).as_bool() ?? false }
+
+priv fn unit_named(s: Scene, name: str) -> u64 fails { Fault } {
+    if name == "" { return 0 }
+    for i in 0..s.cast.units.len() { if s.cast.units[i].id == name { return i } }
+    fail Fault { code: "bad_argument", says: "there is no unit \"$name\"", hint: "Units: ${std.text.join([u.id.clone() for u in s.cast.units], ", ")}" }
+}
+priv fn path_named(st: Stage, name: str) -> u64 fails { Fault } {
+    for i in 0..st.paths.len() { if st.paths[i].id == name { return i } }
+    fail Fault { code: "no_item", says: "there is no path \"$name\"", hint: "Paths: ${std.text.join([p.id.clone() for p in st.paths], ", ")}" }
+}
+
+priv fn look(s: Scene, args: std.json.Value) -> Reply needs { std.tasks.Tasks } fails { Fault } {
+    let st = s.stage
+    let full = Box { x0: 0.0, y0: 0.0, x1: st.size.x, y1: st.size.y }
+    let show: Vec<str> = []
+    for w in items(at(args, "show")) {
+        let one = w.as_str() ?? ""
+        if one == "all" { for x in ["ground", "water", "layers", "paths", "sites", "anchors"] { show.push(x.clone()) }; continue }
+        if !has(["ground", "water", "layers", "paths", "sites", "anchors"], one) {
+            fail Fault { code: "bad_argument", says: "look: unknown overlay ${w.encode()}", hint: "Overlays: ground, water, layers, paths, sites, anchors, all." }
+        }
+        show.push(one)
+    }
+    let only = word(args, "unit")
+    let walk = at(args, "walk")
+    if !walk.is_null() { known(walk, "walk", ["path", "from", "to", "unit", "side"])? }
+    if word(walk, "unit") != "" { only = word(walk, "unit") }
+    let unit = unit_named(s, only)?
+    let placed: Vec<Walker> = []
+    for one in items(at(args, "place")) {
+        known(one, "place", ["path", "s", "unit", "side"])?
+        placed.push(Walker { path: path_named(st, word(one, "path"))?, s: read_num(one, "s", "place", 0.0)?, unit: unit_named(s, word(one, "unit"))?, side: read_num(one, "side", "place", 0.0)? })
+    }
+    let frames = read_num(args, "frames", "look", if walk.is_null() { 1.0 } else { 9.0 })?.clamp(1.0, 24.0).to_u64()
+    let time = read_num(args, "time", "look", 0.0)?
+    let every = read_num(args, "every", "look", 0.5)?
+    let track: Vec<Walker> = []
+    let box = full
+    if !walk.is_null() {
+        let path = path_named(st, word(walk, "path"))?
+        let total = length(st.paths[path].points)
+        let from = read_num(walk, "from", "walk", 0.0)?
+        let to = read_num(walk, "to", "walk", total)?
+        if from < 0.0 { from += total }
+        if to < 0.0 { to += total }
+        let side = read_num(walk, "side", "walk", 0.0)?
+        let feet: Vec<Pt> = []
+        for i in 0..frames {
+            let w = Walker { path, s: from + (to - from) * i.to_f64() / (std.num.max(frames, 2) - 1).to_f64(), unit, side }
+            feet.push(w.foot(st))
+            track.push(w)
+        }
+        let size = s.cast.units[unit].size
+        let b = bounds(feet)
+        box = clamp_box(Box { x0: b.x0 - size * 0.8, y0: b.y0 - size * 1.2, x1: b.x1 + size * 0.8, y1: b.y1 + size * 0.5 }, st.size)
+    }
+    if word(args, "item") != "" { box = clamp_box(item_box(st, word(args, "item"))?.grow(50.0), st.size) }
+    if !at(args, "box").is_null() {
+        let v = [x.as_f64() ?? -1.0e9 for x in items(at(args, "box"))]
+        if v[2] - v[0] < 8.0 || v[3] - v[1] < 8.0 || v[0] < -1.0e8 || v[1] < -1.0e8 { fail Fault { code: "bad_argument", says: "look: box must be [x0, y0, x1, y1] with x1 > x0 and y1 > y0, at least 8 units each way" } }
+        box = clamp_box(Box { x0: v[0], y0: v[1], x1: v[2], y1: v[3] }, st.size)
+        if box.w() < 1.0 || box.h() < 1.0 { fail Fault { code: "bad_argument", says: "look: the box lies outside the stage" } }
+    }
+    let zoom = read_num(args, "zoom", "look", zoom_for(box, frames))?.clamp(0.05, 12.0)
+    if box.w() * zoom > 8000.0 || box.h() * zoom > 8000.0 { fail Fault { code: "bad_argument", says: "look: that zoom makes a picture over 8000 pixels wide", hint: "Use a smaller box or zoom." } }
+    let crowded = truth(args, "units")
+    let grid = read_num(args, "grid", "look", if show.len() > 0 && !crowded && frames == 1 { nice_grid(box.w()) } else { 0.0 })?
+    let tiles: Vec<Canvas> = []
+    for i in 0..frames {
+        let t = time + i.to_f64() * every
+        let walkers: Vec<Walker> = []
+        if track.len() > 0 { let w = track[i]; walkers.push(Walker { path: w.path, s: w.s, unit: w.unit, side: w.side }) }
+        else {
+            if crowded { walkers = crowd(s, t, if only == "" { .None } else { .Some(unit) }) }
+            for w in placed { walkers.push(Walker { path: w.path, s: w.s, unit: w.unit, side: w.side }) }
+        }
+        let one = picture(s, Look { box, zoom, time: t, grid, show: show.clone(), walkers, pads: true, towers: truth(args, "towers"), still: false })
+        if track.len() > 0 {
+            let foot = track[i].foot(st)
+            one.text(3.0, 3.0, "s=${track[i].s.round().to_i64()} feet ${foot.x.round().to_i64()},${foot.y.round().to_i64()}", 1.0, rgb(0xffffff))
+        }
+        tiles.push(one)
+    }
+    let data = obj().put("rev", text(s.rev)).put("box", box.json()).put("pixels_per_unit", exact((zoom * 1000.0).round() / 1000.0)).put("frames", count(frames)).done()
+    let name = word(args, "item")
+    let gap = name.find(" ") ?? 0
+    if gap > 0 {
+        let (holder, key) = home(name[0..gap])?
+        let id = name[gap + 1..]
+        for one in items(listed(s.doc, holder, key)) { if word(one, "id") == id { data = with(data, "item", one.clone()) } }
+    }
+    let out = if tiles.len() == 1 { std.mem.replace(mut tiles[0], Canvas.new(Box { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, 1.0)) } else { sheet(tiles, if tiles.len() == 2 || tiles.len() == 4 { 2 } else { 3 }) }
+    Reply { data, picture: .Some(out) }
+}
+
+priv fn probe(s: Scene, args: std.json.Value) -> Reply fails { Fault } {
+    let st = s.stage
+    let out: Vec<std.json.Value> = []
+    for p in to_line(at(args, "at"), "at", 1)? {
+        let c = s.art.mean(p.x, p.y, 4.0)
+        let hex: str = ""
+        for v in [c.r, c.g, c.b] {
+            let b = v.round().to_u64()
+            for h in [b / 16, b % 16] { hex.push("0123456789abcdef"[h..h + 1]) }
+        }
+        let here = [text(st.layers[i].id) for i in 0..st.layers.len() if s.cuts[i].cover(p) > 0.5]
+        let front = fronts(s, p)
+        let o = obj().put("at", p.json()).put("colour", text("#$hex")).put("ground", flag(s.ground.at(p) > 127))
+            .put("water", flag(if s.flow is .Some(f) { f.wet.at(p) > 127 } else { false })).put("layers", list(here))
+            .put("in_front_of_feet_here", list([text(st.layers[i].id) for i in front if s.cuts[i].cover(p) > 0.5 || s.cuts[i].cover(pt(p.x, p.y - st.unit.y / 2.0)) > 0.5]))
+            .put("unit_visible", exact((visible(s, p, st.unit, front) * 100.0).round() / 100.0))
+        let best: f64 = 1.0e9
+        let word: str = ""
+        let along_it: f64 = 0.0
+        for x in st.paths { let n = nearest(x.points, p); if n.d < best { best = n.d; word = x.id.clone(); along_it = n.s } }
+        if word != "" { o = (move o).put("nearest_path", obj().put("id", text(word)).put("distance", num(best)).put("s", num(along_it)).done()) }
+        out.push((move o).done())
+    }
+    Reply { data: obj().put("rev", text(s.rev)).put("positions", list(out)).done(), picture: .None }
+}

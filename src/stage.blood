@@ -1,0 +1,234 @@
+/// The stage file: its types, how it is read, and every rule about its shape.
+namespace diorama
+
+pub struct Patch { pub id: str, pub outline: Vec<Pt> }
+/// `within`, when it has any outlines, is as far as the seeds may spread.
+pub struct Region { pub seeds: Vec<Pt>, pub spread: f64, pub within: Vec<Patch>, pub add: Vec<Patch>, pub cut: Vec<Patch> }
+@derive(Copy, Eq)
+pub enum Kind { Occluder, Front, Back }
+pub struct Layer {
+    pub id: str
+    pub kind: Kind
+    pub outline: Vec<Pt>
+    pub holes: Vec<Vec<Pt>>
+    /// Where the thing meets the ground, left to right. Feet below this line are in front of it.
+    pub base: Vec<Pt>
+    pub depth: Option<f64>, pub soft: f64
+}
+pub struct Path { pub id: str, pub points: Vec<Pt>, pub width: f64, pub enter: str, pub leave: str }
+pub struct Site { pub id: str, pub at: Pt, pub size: Pt, pub stand: Option<Pt> }
+pub struct Stream { pub id: str, pub points: Vec<Pt> }
+pub struct Fall { pub id: str, pub points: Vec<Pt>, pub width: f64 }
+pub struct Anchor { pub id: str, pub at: Pt }
+pub struct Stage {
+    pub name: str
+    pub image: str
+    pub detail: str
+    pub cast: str
+    pub size: Pt
+    pub pitch: f64
+    pub unit: Pt
+    pub ground: Region
+    pub layers: Vec<Layer>
+    pub paths: Vec<Path>
+    pub sites: Vec<Site>
+    pub water: Region
+    pub streams: Vec<Stream>
+    pub falls: Vec<Fall>
+    pub anchors: Vec<Anchor>
+}
+
+/// Item kinds an edit can name: the word, the object that holds the list, and the list.
+pub const KINDS: [(str, str, str); 11] = [
+    ("path", "", "paths"), ("layer", "", "layers"), ("site", "", "sites"), ("anchor", "", "anchors"),
+    ("deck", "ground", "add"), ("hole", "ground", "cut"),
+    ("basin", "water", "within"), ("pool", "water", "add"), ("rock", "water", "cut"), ("stream", "water", "streams"), ("fall", "water", "falls"),
+]
+
+priv fn wrong(at: str, says: str, hint: str) -> Fault { Fault { code: "bad_stage", says: "$at: $says", hint: hint.clone() } }
+
+/// Refuse keys nobody reads, since a misspelled key would otherwise be ignored in silence.
+pub fn known(v: std.json.Value, at: str, keys: [str]) fails { Fault } {
+    let .Object { keys: found, .. } = v else { fail wrong(at, "expected an object", "") }
+    for i in 0..found.len() {
+        if !(for k in keys { if k == found.get(i) { break true } } else { false }) {
+            fail wrong(at, "unknown key \"${found.get(i)}\"", "Known keys: ${std.text.join([k.clone() for k in keys], ", ")}")
+        }
+    }
+}
+pub fn read_num(v: std.json.Value, key: str, at: str, or: f64) -> f64 fails { Fault } {
+    let x = at_key(v, key)
+    if x.is_null() { return or }
+    let .Some(n) = x.as_f64() else { fail wrong("$at.$key", "expected a number", "") }
+    n
+}
+priv fn at_key(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn read_str(v: std.json.Value, key: str, at: str) -> str fails { Fault } {
+    let x = at_key(v, key)
+    if x.is_null() { return "" }
+    let .Some(s) = x.as_str() else { fail wrong("$at.$key", "expected text", "") }
+    s
+}
+pub fn to_pt(v: std.json.Value, at: str) -> Pt fails { Fault } {
+    if v.is_array() && v.len() == 2 {
+        if (v.at(0) ?? .Null).as_f64() is .Some(x) {
+            if (v.at(1) ?? .Null).as_f64() is .Some(y) { return pt(x, y) }
+        }
+    }
+    fail wrong(at, "expected a position [x, y] in stage units", "")
+}
+pub fn to_line(v: std.json.Value, at: str, least: u64) -> Vec<Pt> fails { Fault } {
+    if !v.is_array() || v.len() < least { fail wrong(at, "expected a list of at least $least positions [x, y]", "") }
+    let out: Vec<Pt> = []
+    for i in 0..v.len() { out.push(to_pt(v.at(i) ?? .Null, "$at[$i]")?) }
+    out
+}
+priv fn read_id(v: std.json.Value, at: str, mut seen: Set<str>) -> str fails { Fault } {
+    let id = read_str(v, "id", at)?
+    if id == "" { fail wrong(at, "needs an id", "Give each item a short id, such as \"upper\" or \"3\".") }
+    // Ids become file names in an export.
+    if id.contains("/") || id.contains("\\") || id.contains("\n") { fail wrong(at, "the id \"$id\" holds a slash or a line break", "Use letters, digits, - and _.") }
+    if !seen.insert(id.clone()) { fail wrong(at, "the id \"$id\" is used twice", "") }
+    id
+}
+priv fn read_patches(v: std.json.Value, at: str) -> Vec<Patch> fails { Fault } {
+    let out: Vec<Patch> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..v.len() {
+        let one = v.at(i) ?? .Null
+        let here = "$at[$i]"
+        known(one, here, ["id", "outline", "note"])?
+        out.push(Patch { id: read_id(one, here, mut seen)?, outline: to_line(at_key(one, "outline"), "$here.outline", 3)? })
+    }
+    out
+}
+priv fn read_region(v: std.json.Value, at: str, spread: f64) -> Region fails { Fault } {
+    let seeds = at_key(v, "seeds")
+    Region {
+        seeds: if seeds.is_null() { [] } else { to_line(seeds, "$at.seeds", 0)? },
+        spread: read_num(v, "spread", at, spread)?,
+        within: read_patches(at_key(v, "within"), "$at.within")?,
+        add: read_patches(at_key(v, "add"), "$at.add")?,
+        cut: read_patches(at_key(v, "cut"), "$at.cut")?,
+    }
+}
+
+/// Read a stage document. Every refusal names the exact place.
+pub fn read_stage(v: std.json.Value) -> Stage fails { Fault } {
+    known(v, "stage", ["diorama", "name", "image", "detail", "cast", "size", "camera", "unit", "pad", "ground", "layers",
+        "paths", "sites", "water", "anchors", "game", "note"])?
+    if at_key(v, "diorama").as_u64() != .Some(1) { fail wrong("stage.diorama", "expected the format version 1", "") }
+    let size = to_pt(at_key(v, "size"), "stage.size")?
+    if size.x < 16.0 || size.y < 16.0 || size.x > 8192.0 || size.y > 8192.0 { fail wrong("stage.size", "each side must be 16 to 8192 units", "") }
+    let unit = at_key(v, "unit")
+    let pad = if at_key(v, "pad").is_null() { pt(110.0, 50.0) } else { to_pt(at_key(v, "pad"), "stage.pad")? }
+    let camera = at_key(v, "camera")
+    if !camera.is_null() { known(camera, "stage.camera", ["pitch"])? }
+    let ground = at_key(v, "ground")
+    if !ground.is_null() { known(ground, "ground", ["seeds", "spread", "add", "cut"])? }
+    let water = at_key(v, "water")
+    if !water.is_null() { known(water, "water", ["seeds", "spread", "within", "add", "cut", "streams", "falls"])? }
+    let body = if unit.is_null() { pt(44.0, 62.0) } else { to_pt(unit, "stage.unit")? }
+
+    let layers: Vec<Layer> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..at_key(v, "layers").len() {
+        let one = at_key(v, "layers").at(i) ?? .Null
+        let here = "layers[$i]"
+        known(one, here, ["id", "kind", "outline", "holes", "base", "depth", "soft", "note"])?
+        let id = read_id(one, here, mut seen)?
+        let outline = to_line(at_key(one, "outline"), "$here.outline", 3)?
+        let kind = match read_str(one, "kind", here)? {
+            k if k == "" || k == "occluder" => Kind.Occluder,
+            k if k == "front" => Kind.Front,
+            k if k == "back" => Kind.Back,
+            _ => fail wrong("$here.kind", "expected occluder, front or back", "An occluder sorts with units by its base line. Front always covers them, back never does."),
+        }
+        let b = bounds(outline)
+        let base: Vec<Pt> = if at_key(one, "base").is_null() { [pt(b.x0, b.y1), pt(b.x1, b.y1)] } else { to_line(at_key(one, "base"), "$here.base", 1)? }
+        for j in 1..base.len() {
+            if base[j].x < base[j - 1].x { fail wrong("$here.base", "must run from left to right", "Sort the base points by x.") }
+        }
+        let holes: Vec<Vec<Pt>> = []
+        for j in 0..at_key(one, "holes").len() { holes.push(to_line(at_key(one, "holes").at(j) ?? .Null, "$here.holes[$j]", 3)?) }
+        let depth: Option<f64> = if at_key(one, "depth").is_null() { .None } else { .Some(read_num(one, "depth", here, 0.0)?) }
+        layers.push(Layer { id, kind, outline, holes, base, depth, soft: read_num(one, "soft", here, 0.0)?.clamp(0.0, 60.0) })
+    }
+
+    let paths: Vec<Path> = []
+    seen.clear()
+    for i in 0..at_key(v, "paths").len() {
+        let one = at_key(v, "paths").at(i) ?? .Null
+        let here = "paths[$i]"
+        known(one, here, ["id", "points", "width", "enter", "leave", "note"])?
+        let ends: Vec<str> = []
+        for key in ["enter", "leave"] {
+            let how = read_str(one, key, here)?
+            if how != "" && how != "hidden" && how != "fade" && how != "edge" && how != "open" {
+                fail wrong("$here.$key", "expected hidden, fade, edge or open", "hidden: behind a layer. fade: the game fades units. edge: off the picture. open: units may appear in plain sight.")
+            }
+            ends.push(if how == "" { "hidden" } else { how })
+        }
+        paths.push(Path {
+            id: read_id(one, here, mut seen)?
+            points: to_line(at_key(one, "points"), "$here.points", 2)?
+            width: read_num(one, "width", here, (body.x * 0.6).round())?
+            enter: ends[0].clone()
+            leave: ends[1].clone()
+        })
+    }
+
+    let sites: Vec<Site> = []
+    seen.clear()
+    for i in 0..at_key(v, "sites").len() {
+        let one = at_key(v, "sites").at(i) ?? .Null
+        let here = "sites[$i]"
+        known(one, here, ["id", "at", "size", "stand", "note"])?
+        sites.push(Site {
+            id: read_id(one, here, mut seen)?
+            at: to_pt(at_key(one, "at"), "$here.at")?
+            size: if at_key(one, "size").is_null() { pad } else { to_pt(at_key(one, "size"), "$here.size")? }
+            stand: if at_key(one, "stand").is_null() { .None } else { .Some(to_pt(at_key(one, "stand"), "$here.stand")?) }
+        })
+    }
+
+    let streams: Vec<Stream> = []
+    seen.clear()
+    for i in 0..at_key(water, "streams").len() {
+        let one = at_key(water, "streams").at(i) ?? .Null
+        known(one, "water.streams[$i]", ["id", "points", "note"])?
+        streams.push(Stream { id: read_id(one, "water.streams[$i]", mut seen)?, points: to_line(at_key(one, "points"), "water.streams[$i].points", 2)? })
+    }
+    let falls: Vec<Fall> = []
+    seen.clear()
+    for i in 0..at_key(water, "falls").len() {
+        let one = at_key(water, "falls").at(i) ?? .Null
+        let here = "water.falls[$i]"
+        known(one, here, ["id", "points", "width", "note"])?
+        falls.push(Fall { id: read_id(one, here, mut seen)?, points: to_line(at_key(one, "points"), "$here.points", 2)?, width: read_num(one, "width", here, 40.0)? })
+    }
+    let anchors: Vec<Anchor> = []
+    seen.clear()
+    for i in 0..at_key(v, "anchors").len() {
+        let one = at_key(v, "anchors").at(i) ?? .Null
+        known(one, "anchors[$i]", ["id", "at", "note"])?
+        anchors.push(Anchor { id: read_id(one, "anchors[$i]", mut seen)?, at: to_pt(at_key(one, "at"), "anchors[$i].at")? })
+    }
+    Stage {
+        name: read_str(v, "name", "stage")?
+        image: read_str(v, "image", "stage")?
+        detail: read_str(v, "detail", "stage")?
+        cast: read_str(v, "cast", "stage")?
+        size
+        pitch: read_num(camera, "pitch", "stage.camera", 44.0)?
+        unit: body
+        ground: read_region(ground, "ground", 16.0)?
+        layers
+        paths
+        sites
+        water: read_region(water, "water", 26.0)?
+        streams
+        falls
+        anchors
+    }
+}

@@ -1,0 +1,395 @@
+/// The faults that keep coming back in painted stages, found by walking every path.
+namespace diorama
+
+/// `level` is error, warning or note. `item` is what to edit, such as "path upper".
+pub struct Finding { pub code: str, pub level: str, pub item: str, pub at: Pt, pub says: str, pub hint: str, pub amount: f64 }
+
+priv fn found(code: str, level: str, item: str, at: Pt, says: str, hint: str) -> Finding {
+    Finding { code: code.clone(), level: level.clone(), item: item.clone(), at: at.neat(), says: says.clone(), hint: hint.clone(), amount: 0.0 }
+}
+
+/// Two findings are the same fault when they name the same thing in about the same place.
+pub fn Finding.same(a: Finding, b: Finding) -> bool { a.code == b.code && a.item == b.item && a.at.dist(b.at) < 60.0 }
+
+pub fn Finding.json(f: Finding) -> std.json.Value {
+    obj().put("code", text(f.code)).put("level", text(f.level)).put("item", text(f.item)).put("at", f.at.json())
+        .put("says", text(f.says)).put("hint", text(f.hint)).done()
+}
+
+priv const STRIDE: f64 = 4.0
+
+/// What one step of a path looks like to the player.
+@derive(Copy)
+priv struct Step { s: f64, foot: Pt, firm: bool, seen: f64 }
+
+/// The share of a standing figure left visible by the layers in front of it.
+pub fn visible(s: Scene, foot: Pt, body: Pt, front: [u64]) -> f64 {
+    let sum: f64 = 0.0
+    for j in 0..8 {
+        for i in 0..4 {
+            let p = pt(foot.x + body.x * 0.7 * ((i.to_f64() + 0.5) / 4.0 - 0.5), foot.y - body.y * (j.to_f64() + 0.5) / 8.0)
+            if p.x >= 0.0 && p.y >= 0.0 && p.x < s.stage.size.x && p.y < s.stage.size.y { sum += shown(s, front, p) }
+        }
+    }
+    sum / 32.0
+}
+
+pub fn check(s: Scene) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let st = s.stage
+    shapes(s, mut out)
+    for i in 0..st.paths.len() { walk(s, st.paths[i], mut out) }
+    sites(s, mut out)
+    fringes(s, mut out)
+    water(s, mut out)
+    if st.ground.seeds.len() + st.ground.add.len() == 0 {
+        out.push(found("no_ground", "warning", "ground", pt(0.0, 0.0), "no walkable ground is set, so feet cannot be checked", "Set ground.seeds to a few positions on the painted road."))
+    }
+    leak(s, mut out)
+    if st.paths.len() == 0 { out.push(found("no_paths", "note", "stage", pt(0.0, 0.0), "the stage has no paths", "Put a path with `through` stops along the painted road.")) }
+    if st.sites.len() == 0 { out.push(found("no_sites", "note", "stage", pt(0.0, 0.0), "the stage has no build sites", "Put sites beside the road.")) }
+    out
+}
+
+priv fn shapes(s: Scene, mut out: Vec<Finding>) {
+    let st = s.stage
+    for l in st.layers {
+        let name = "layer ${l.id}"
+        if self_crossing(l.outline) is .Some(p) { out.push(found("crossed_outline", "error", name, p, "the outline crosses itself", "Reorder the points around the edge, or draw it again.")) }
+        let b = bounds(l.outline)
+        let a = bounds(l.base)
+        if l.kind is .Occluder && (a.y0 < b.y0 - 2.0 || a.y1 > b.y1 + st.unit.y * 1.5) {
+            out.push(found("base_away", "warning", name, l.base[0], "the base line lies outside the outline (rows ${b.y0.round().to_i64()} to ${b.y1.round().to_i64()})", "The base is where the thing touches the ground, left to right."))
+        }
+    }
+    crossed(st.ground.add, "deck", mut out)
+    crossed(st.ground.cut, "hole", mut out)
+    crossed(st.water.within, "basin", mut out)
+    crossed(st.water.add, "pool", mut out)
+    crossed(st.water.cut, "rock", mut out)
+}
+priv fn crossed(patches: [Patch], kind: str, mut out: Vec<Finding>) {
+    for p in patches {
+        if self_crossing(p.outline) is .Some(q) { out.push(found("crossed_outline", "error", "$kind ${p.id}", q, "the outline crosses itself", "Reorder the points around the edge.")) }
+    }
+}
+
+/// Whether water lies on both sides of the way from `a` to `b`, or right under `mid`. A bridge floor hides the water below it.
+priv fn spans_water(s: Scene, a: Pt, mid: Pt, b: Pt) -> bool {
+    let .Some(f) = s.flow else { return false }
+    if f.wet.at(mid) > 127 { return true }
+    let d = a.dist(b).max(0.001)
+    let left = false
+    let right = false
+    for k in 1..=(s.stage.unit.y * 2.5 / 4.0).to_u64() {
+        let u = pt((b.y - a.y) / d * k.to_f64() * 4.0, (a.x - b.x) / d * k.to_f64() * 4.0)
+        if f.wet.at(pt(mid.x + u.x, mid.y + u.y)) > 127 { left = true }
+        if f.wet.at(pt(mid.x - u.x, mid.y - u.y)) > 127 { right = true }
+    }
+    left && right
+}
+
+priv fn steady(s: Scene, foot: Pt, p: Pt) -> bool { s.ground.at(p) > 127 || shown(s, fronts(s, foot), p) < 0.5 }
+
+priv fn walk(s: Scene, path: Path, mut out: Vec<Finding>) {
+    let st = s.stage
+    let name = "path ${path.id}"
+    let total = length(path.points)
+    let grounded = st.ground.seeds.len() + st.ground.add.len() > 0
+    let steps: Vec<Step> = []
+    let was: Vec<bool> = [false for _ in st.layers]
+    let last: Pt = path.points[0]
+    let on_top: Vec<f64> = [-1.0e9 for _ in st.layers]
+    let popped: Vec<f64> = [-1.0e9 for _ in st.layers]
+    let (big, giant) = largest(s)
+    let n = (total / STRIDE).floor().to_u64()
+    for k in 0..=n {
+        let at = k.to_f64() * STRIDE
+        let foot = along(path.points, at)
+        let inside_view = foot.x >= 0.0 && foot.y >= 0.0 && foot.x < st.size.x && foot.y < st.size.y
+        let front = fronts(s, foot)
+        // Feet nobody sees may stand on anything.
+        let hidden = shown(s, front, pt(foot.x, foot.y - 2.0)) < 0.5
+        steps.push(Step { s: at, foot, firm: !grounded || !inside_view || hidden || s.ground.at(foot) > 127, seen: visible(s, foot, st.unit, front) })
+        for i in 0..st.layers.len() {
+            let l = st.layers[i]
+            if !(l.kind is .Occluder) { continue }
+            let behind = hides(l, foot)
+            if k > 0 && behind != was[i] && at - popped[i] > 60.0 {
+                // Changing sides is only clean where the thing covers nothing of the body.
+                let jump = 1.0 - visible(s, last, st.unit, [i])
+                let most = 1.0 - visible(s, last, big, [i])
+                if jump > 0.12 || most > 0.2 {
+                    popped[i] = at
+                    let (who, share) = if jump > 0.12 { ("a unit", jump) } else { ("$giant, the largest unit,", most) }
+                    out.push(found("wrong_order", if jump > 0.12 { "error" } else { "warning" }, name, foot,
+                        "$who jumps ${if behind { "behind" } else { "in front of" }} layer ${l.id} while ${(share * 100.0).round().to_i64()}% of it overlaps, at s=${at.to_i64()}",
+                        "The base line of ${l.id} crosses the path here. Past its last point a base runs on level, so a steep extra point beside the thing can turn it away. Or move the base or the path, or split the layer."))
+                }
+            }
+            if !behind && inside_view && s.cuts[i].cover(foot) > 0.5 && at - on_top[i] > 60.0 {
+                on_top[i] = at
+                out.push(found("over_layer", "error", name, foot, "feet stand on layer ${l.id} and the unit is drawn over it",
+                    "If units pass behind it here, lower its base line. If it is floor, cut it from the outline."))
+            }
+            was[i] = behind
+        }
+        last = foot
+    }
+    // Stretches with no ground underfoot.
+    let from: u64 = 0
+    while from <= n {
+        if steps[from].firm { from += 1; continue }
+        let to = from
+        while to <= n && !steps[to].firm { to += 1 }
+        let long = steps[to - 1].s - steps[from].s + STRIDE
+        let mid = steps[(from + to) / 2].foot
+        let over_water = long >= 8.0 && spans_water(s, along(path.points, steps[from].s - 3.0), mid, along(path.points, steps[to - 1].s + 3.0))
+        let where_at = "for ${long.round().to_i64()} units from s=${steps[from].s.to_i64()}"
+        if over_water {
+            out.push(found("bridge_gap", "error", name, mid, "feet cross water with no deck $where_at", "Put a deck over the bridge floor that reaches the road on both sides."))
+        } else if long >= 8.0 {
+            out.push(found("feet_off_ground", if long > 40.0 { "error" } else { "warning" }, name, mid, "feet leave the painted ground $where_at",
+                "Move the path onto the road, or put a deck if this is floor in another colour."))
+        }
+        from = to
+    }
+    // A road that is painted over somewhere sends the route back the way it came.
+    let again: u64 = 0
+    let turn: u64 = 0
+    for k in 0..=n {
+        let j = k + 40
+        while j <= n {
+            let gap = steps[k].foot.dist(steps[j].foot)
+            if gap < 14.0 { if again == 0 { turn = k }; again += 1; break }
+            // No point nearer than this can lie closer than the gap allows.
+            j += std.num.max(1, ((gap - 14.0) / STRIDE).floor().max(0.0).to_u64())
+        }
+    }
+    if again >= 10 {
+        out.push(found("doubles_back", "error", name, steps[turn].foot, "the path walks back over itself for about ${again * 4} units, first at s=${steps[turn].s.to_i64()}",
+            "The ground between two stops is probably broken, for example under a tree that hangs over the road. Look with show ground, put a deck there, then put the path again."))
+    }
+    // Wide units need room on both sides.
+    let tight: u64 = 0
+    let worst = path.points[0]
+    let spans: Vec<(str, f64, f64)> = []
+    if grounded {
+        for step in steps {
+            if !step.firm || step.seen < 0.5 || step.foot.x < path.width || step.foot.x > st.size.x - path.width || step.foot.y < path.width || step.foot.y > st.size.y - path.width { continue }
+            let a = along(path.points, step.s - 3.0)
+            let b = along(path.points, step.s + 3.0)
+            let d = a.dist(b).max(0.001)
+            let u = pt((b.y - a.y) / d * path.width / 2.0, (a.x - b.x) / d * path.width / 2.0)
+            let left = pt(step.foot.x + u.x, step.foot.y + u.y)
+            let right = pt(step.foot.x - u.x, step.foot.y - u.y)
+            let bad_left = !steady(s, step.foot, left)
+            if !bad_left && steady(s, step.foot, right) { continue }
+            if tight == 0 { worst = step.foot }
+            tight += 1
+            let out_x = if bad_left { u.x } else { -u.x }
+            let out_y = if bad_left { u.y } else { -u.y }
+            let side = if out_x.abs() > out_y.abs() { if out_x < 0.0 { "left" } else { "right" } } else if out_y < 0.0 { "upper" } else { "lower" }
+            let k = spans.len()
+            if k > 0 && spans[k - 1].0 == side && step.s - spans[k - 1].2 < STRIDE * 2.5 { spans[k - 1].2 = step.s } else { spans.push((side.clone(), step.s, step.s)) }
+        }
+    }
+    if tight.to_f64() * STRIDE > 24.0 {
+        let places = [if x.1 == x.2 { "${x.0} side at s=${x.1.to_i64()}" } else { "${x.0} side s=${x.1.to_i64()} to ${x.2.to_i64()}" } for x in spans]
+        let f = found("near_edge", "warning", name, worst, "a ${path.width.round().to_i64()} unit wide lane is partly off the ground for ${(tight.to_f64() * STRIDE).round().to_i64()} units in all: ${std.text.join(places, ", ")}",
+            "Move the path to the middle of the road, or lower the path's width. Fine where the painted road itself is this narrow.")
+        f.amount = tight.to_f64() * STRIDE
+        out.push(f)
+    }
+    // Units must not appear or vanish in plain sight.
+    for (first, how) in [(true, path.enter.clone()), (false, path.leave.clone())] {
+        let step = if first { steps[0] } else { steps[n] }
+        let p = path.points[if first { 0 } else { path.points.len() - 1 }]
+        let outside = p.x < -st.unit.x / 2.0 || p.y < 0.0 || p.x > st.size.x + st.unit.x / 2.0 || p.y > st.size.y + st.unit.y
+        let word = if first { "appear" } else { "vanish" }
+        let key = if first { "enter" } else { "leave" }
+        if how == "edge" && !outside {
+            out.push(found("pop_$word", "error", name, p, "units $word inside the picture", "Extend the path past the edge of the picture."))
+        } else if how == "hidden" && !outside && visible(s, step.foot, big, fronts(s, step.foot)) > 0.04 {
+            out.push(found("pop_$word", "error", name, p, "units $word in plain sight: ${(visible(s, step.foot, big, fronts(s, step.foot)) * 100.0).round().to_i64()}% of the largest one shows",
+                "Extend the path behind a layer (kind front for a tunnel mouth), or set \"$key\" to fade or open if the game handles it."))
+        }
+    }
+    // A long unseen stretch is fine under a bridge and wrong behind a wall.
+    let k: u64 = 0
+    while k <= n {
+        if steps[k].seen > 0.1 { k += 1; continue }
+        let to = k
+        while to <= n && steps[to].seen <= 0.1 { to += 1 }
+        let long = steps[to - 1].s - steps[k].s
+        if k > 0 && to <= n && long > st.unit.x * 2.0 {
+            out.push(found("unseen", "note", name, steps[(k + to) / 2].foot, "units cannot be seen for ${long.round().to_i64()} units", "Right for a tunnel. Otherwise check the layer in front."))
+        }
+        k = to
+    }
+}
+
+/// The body and name of the largest unit, which the ordinary body does not stand for.
+priv fn largest(s: Scene) -> (Pt, str) {
+    let big = s.stage.unit
+    let who: str = "an ordinary unit"
+    for u in s.cast.units { if u.size * 0.8 > big.y { big = pt(u.size * 0.7, u.size * 0.8); who = u.id.clone() } }
+    (big, who)
+}
+
+/// Ground that spread far from every path has usually leaked onto rock or walls of the same colour.
+priv fn leak(s: Scene, mut out: Vec<Finding>) {
+    let st = s.stage
+    if st.paths.len() == 0 { return }
+    let far: u64 = 0
+    let all: u64 = 0
+    let spot = pt(0.0, 0.0)
+    let most: f64 = 0.0
+    for j in 0..s.ground.h / 4 {
+        for i in 0..s.ground.w / 4 {
+            if s.ground.px[j * 4 * s.ground.w + i * 4] < 128 { continue }
+            all += 1
+            let p = pt(i.to_f64() * 8.0 + 1.0, j.to_f64() * 8.0 + 1.0)
+            let d: f64 = 1.0e9
+            for path in st.paths { d = d.min(nearest(path.points, p).d) }
+            if d > st.unit.x * 3.0 { far += 1; if d > most { most = d; spot = p } }
+        }
+    }
+    if far * 25 > all {
+        out.push(found("ground_leak", "warning", "ground", spot, "${far * 100 / all}% of the ground lies more than ${(st.unit.x * 3.0).round().to_i64()} units from any path, farthest here",
+            "It leaked onto something of the road's colour. Lower ground.spread, drop the seed in shade, or cut a hole. Use a deck for a shaded tunnel floor."))
+    }
+}
+
+/// How far a position is inside an ellipse: under 1 is inside.
+priv fn reach(site: Site, p: Pt) -> f64 { std.f64.hypot((p.x - site.at.x) / (site.size.x / 2.0), (p.y - site.at.y) / (site.size.y / 2.0)) }
+
+priv fn sites(s: Scene, mut out: Vec<Finding>) {
+    let st = s.stage
+    for i in 0..st.sites.len() {
+        let site = st.sites[i]
+        let name = "site ${site.id}"
+        let hit = false
+        for path in st.paths {
+            let near = nearest(path.points, site.at)
+            let room = Site { id: "", at: site.at, size: pt(site.size.x + path.width, site.size.y + path.width * 0.7), stand: .None }
+            let total = length(path.points)
+            let worst: f64 = 9.0
+            let k = (near.s - 120.0).max(0.0)
+            while k < total && k < near.s + 120.0 { worst = worst.min(reach(room, along(path.points, k))); k += 4.0 }
+            if worst < 1.0 { hit = true; out.push(found("site_on_road", "error", name, near.at, "the pad overlaps the lane of path ${path.id}", "Move the site ${((1.0 - worst) * room.size.y / 2.0).ceil().to_i64()} to ${((1.0 - worst) * room.size.x / 2.0).ceil().to_i64()} units away from the road.")) }
+        }
+        for j in i + 1..st.sites.len() {
+            let other = st.sites[j]
+            let both = Site { id: "", at: site.at, size: pt(site.size.x + other.size.x, site.size.y + other.size.y), stand: .None }
+            if reach(both, other.at) < 1.0 { out.push(found("site_overlap", "error", name, site.at, "the pad overlaps site ${other.id}", "Move them apart.")) }
+        }
+        let b = Box { x0: site.at.x - site.size.x / 2.0, y0: site.at.y - site.size.y / 2.0, x1: site.at.x + site.size.x / 2.0, y1: site.at.y + site.size.y / 2.0 }
+        if b.x0 < 0.0 || b.y0 < 0.0 || b.x1 > st.size.x || b.y1 > st.size.y { out.push(found("site_outside", "error", name, site.at, "the pad leaves the picture", "Move it inside.")) }
+        let wet: f64 = 0.0
+        let covered: f64 = 0.0
+        let paved: f64 = 0.0
+        for k in 0..24 {
+            let (v, u) = (k.to_f64() * 0.2617994).sin_cos()
+            let p = pt(site.at.x + u * site.size.x * 0.45, site.at.y + v * site.size.y * 0.45)
+            if s.flow is .Some(f) { if f.wet.at(p) > 127 { wet += 1.0 } }
+            if shown(s, fronts(s, site.at), p) < 0.5 { covered += 1.0 }
+            if s.ground.at(p) > 127 { paved += 1.0 }
+        }
+        if wet > 2.0 { out.push(found("site_in_water", "error", name, site.at, "the pad reaches into water", "Move it onto dry ground.")) }
+        if paved > 3.0 && !hit { out.push(found("site_on_road", "warning", name, site.at, "${(paved / 0.24).round().to_i64()}% of the pad's rim lies on the painted road", "Move the site off the road, or cut a hole if this ground is not road.")) }
+        if covered > 2.0 { out.push(found("site_covered", "warning", name, site.at, "a layer covers part of the pad", "Move the site, or the layer's base line.")) }
+        if site.stand is .Some(p) {
+            if !(for path in st.paths { if nearest(path.points, p).d < path.width { break true } } else { false }) {
+                out.push(found("stand_off_road", "warning", name, p, "the stand point is not on any path", "Put it where the site's defenders should meet units."))
+            }
+        }
+    }
+}
+
+/// How much the painting changes across the line through `p`, moved `by` units along its normal.
+priv fn contrast(a: Art, p: Pt, u: Pt, by: f64) -> f64 {
+    a.mean(p.x + u.x * (by - 1.5), p.y + u.y * (by - 1.5), 2.0).lab().gap(a.mean(p.x + u.x * (by + 1.5), p.y + u.y * (by + 1.5), 2.0).lab())
+}
+
+/// Outline stretches that miss the painted edge where a unit passes close behind them.
+priv fn fringes(s: Scene, mut out: Vec<Finding>) {
+    let st = s.stage
+    let trail: Vec<Pt> = []
+    for path in st.paths {
+        let total = length(path.points)
+        for k in 0..=(total / 12.0).to_u64() { trail.push(along(path.points, k.to_f64() * 12.0)) }
+    }
+    for l in st.layers {
+        if l.kind is .Back { continue }
+        let area = bounds(l.outline).grow(st.unit.y)
+        let near = [p for p in trail if p.x > area.x0 && p.x < area.x1 && p.y > area.y0 && p.y < area.y1 && hides(l, p)]
+        if near.len() == 0 { continue }
+        let off: f64 = 0.0
+        let run: f64 = 0.0
+        let worst: f64 = 0.0
+        let spot = l.outline[0]
+        let ring = l.outline.clone()
+        ring.push(l.outline[0])
+        let total = length(ring)
+        let step = 3.0
+        for k in 0..(total / step).to_u64() {
+            let p = along(ring, k.to_f64() * step)
+            // Only edges a body can show against.
+            let used = for q in near { if (p.x - q.x).abs() < st.unit.x * 0.7 && p.y < q.y + 6.0 && p.y > q.y - st.unit.y * 1.1 { break true } } else { false }
+            if !used { run = 0.0; continue }
+            let a = along(ring, k.to_f64() * step - 2.0)
+            let b = along(ring, k.to_f64() * step + 2.0)
+            let d = a.dist(b)
+            if d < 0.5 { continue }
+            let u = pt((b.y - a.y) / d, (a.x - b.x) / d)
+            let here = contrast(s.art, p, u, -1.0).max(contrast(s.art, p, u, 0.0)).max(contrast(s.art, p, u, 1.0))
+            let best = contrast(s.art, p, u, -3.0).max(contrast(s.art, p, u, 3.0)).max(contrast(s.art, p, u, -4.5)).max(contrast(s.art, p, u, 4.5))
+            if best > 30.0 && best > here * 2.0 { run += step; off += step; if run > worst { worst = run; spot = p } } else { run = 0.0 }
+        }
+        if worst >= 15.0 {
+            out.push(found("mask_fringe", "warning", "layer ${l.id}", spot, "the outline misses the painted edge by 3 units or more along ${off.round().to_i64()} units, the longest stretch here",
+                "Put the layer again with \"snap\": 6, or move these points onto the edge."))
+        }
+    }
+}
+
+priv fn water(s: Scene, mut out: Vec<Finding>) {
+    let st = s.stage
+    let .Some(f) = s.flow else { return }
+    let both: u64 = 0
+    let sum = pt(0.0, 0.0)
+    let still: u64 = 0
+    let all: u64 = 0
+    let first = pt(0.0, 0.0)
+    for i in 0..f.wet.px.len() {
+        if f.wet.px[i] < 128 { continue }
+        let p = pt((i % f.w).to_f64() * 2.0 + 1.0, (i / f.w).to_f64() * 2.0 + 1.0)
+        if all == 0 { first = p }
+        all += 1
+        if f.travel[i] < 1.0f32 { still += 1 }
+        let decked = for deck in st.ground.add { if inside(deck.outline, p) { break true } } else { false }
+        if s.ground.px[i] > 127 && !decked { both += 1; sum = pt(sum.x + p.x, sum.y + p.y) }
+    }
+    if both > 250 {
+        out.push(found("water_on_road", "error", "water", pt(sum.x / both.to_f64(), sum.y / both.to_f64()), "${both * 4} square units are both road and water", "The water leaked: put a basin around each body of water, so that its seeds cannot spread past it."))
+    }
+    if all > 0 && st.streams.len() + st.falls.len() == 0 {
+        out.push(found("no_current", "error", "water", first, "the water has no current, so it cannot move the right way", "Put streams along the river, from upstream to downstream."))
+    }
+    if all > 0 && still * 10 > all * 6 { out.push(found("water_still", "warning", "water", pt(0.0, 0.0), "${still * 100 / all}% of the water stays still", "Check the current's direction and the water mask with show water.")) }
+    for fall in st.falls {
+        let mid = along(fall.points, length(fall.points) / 2.0)
+        // A rock may sit in the middle of a fall.
+        let runs = for k in 1..10 { if f.lane(f.veil, along(fall.points, length(fall.points) * k.to_f64() / 10.0)) > 0.3 { break true } } else { false }
+        if !runs { out.push(found("fall_still", "error", "fall ${fall.id}", mid, "the fall does not move", "It lies outside the water. Put its line from the lip to the foot of the painted fall.")) }
+        if fall.points[fall.points.len() - 1].y <= fall.points[0].y { out.push(found("fall_up", "error", "fall ${fall.id}", mid, "the fall runs uphill", "Give the lip first, then the foot.")) }
+    }
+    for one in st.streams {
+        let total = length(one.points)
+        let dry: u64 = 0
+        let n: u64 = 20
+        for k in 0..=n { if f.wet.at(along(one.points, total * k.to_f64() / n.to_f64())) < 128 { dry += 1 } }
+        if dry > 9 { out.push(found("stream_dry", "warning", "stream ${one.id}", one.points[0], "${dry * 100 / 21}% of the stream runs outside the water", "Add water.seeds along it, or move its points.")) }
+    }
+}

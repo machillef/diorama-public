@@ -1,0 +1,140 @@
+/// Points, polylines and polygons in stage units.
+namespace diorama
+
+@derive(Copy, Eq)
+pub struct Pt { pub x: f64, pub y: f64 }
+
+@derive(Copy)
+pub struct Box { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
+pub fn pt(x: f64, y: f64) -> Pt { Pt { x, y } }
+pub fn Pt.dist(a: Pt, b: Pt) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+pub fn Pt.mix(a: Pt, b: Pt, t: f64) -> Pt { pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) }
+
+pub fn Box.w(b: Box) -> f64 { b.x1 - b.x0 }
+pub fn Box.h(b: Box) -> f64 { b.y1 - b.y0 }
+pub fn Box.grow(b: Box, by: f64) -> Box { Box { x0: b.x0 - by, y0: b.y0 - by, x1: b.x1 + by, y1: b.y1 + by } }
+pub fn Box.join(a: Box, b: Box) -> Box {
+    Box { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) }
+}
+pub fn Box.meets(a: Box, b: Box) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+
+pub fn bounds(line: [Pt]) -> Box {
+    let b = Box { x0: 1.0e9, y0: 1.0e9, x1: -1.0e9, y1: -1.0e9 }
+    for p in line { b = b.join(Box { x0: p.x, y0: p.y, x1: p.x, y1: p.y }) }
+    b
+}
+
+pub fn length(line: [Pt]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..line.len() { sum += line[i - 1].dist(line[i]) }
+    sum
+}
+
+/// The point `s` units along the line, clamped to its ends.
+pub fn along(line: [Pt], s: f64) -> Pt {
+    let left = s.max(0.0)
+    for i in 1..line.len() {
+        let d = line[i - 1].dist(line[i])
+        if left <= d { return if d > 0.0 { line[i - 1].mix(line[i], left / d) } else { line[i] } }
+        left -= d
+    }
+    line[line.len() - 1]
+}
+
+/// The nearest place on a line: how far away it is, how far along, and where.
+@derive(Copy)
+pub struct Near { pub d: f64, pub s: f64, pub at: Pt }
+
+pub fn nearest(line: [Pt], p: Pt) -> Near {
+    let best = Near { d: p.dist(line[0]), s: 0.0, at: line[0] }
+    let gone: f64 = 0.0
+    for i in 1..line.len() {
+        let a = line[i - 1]
+        let b = line[i]
+        let span = a.dist(b)
+        if span > 0.0 {
+            let t = (((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (span * span)).clamp(0.0, 1.0)
+            let at = a.mix(b, t)
+            let d = p.dist(at)
+            if d < best.d { best = Near { d, s: gone + span * t, at } }
+        }
+        gone += span
+    }
+    best
+}
+
+/// Height of a left-to-right line at `x`. Past its ends the nearest end counts.
+pub fn level(line: [Pt], x: f64) -> f64 {
+    if x <= line[0].x { return line[0].y }
+    for i in 1..line.len() {
+        let a = line[i - 1]
+        let b = line[i]
+        if x <= b.x { return if b.x > a.x { a.mix(b, (x - a.x) / (b.x - a.x)).y } else { a.y.max(b.y) } }
+    }
+    line[line.len() - 1].y
+}
+
+pub fn inside(ring: [Pt], p: Pt) -> bool {
+    let within = false
+    let j = ring.len() - 1
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[j]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { within = !within }
+        j = i
+    }
+    within
+}
+
+priv fn turn(a: Pt, b: Pt, c: Pt) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+/// The first pair of edges that cross, if the ring is not simple.
+pub fn self_crossing(ring: [Pt]) -> Option<Pt> {
+    let n = ring.len()
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 { continue }
+            let a = ring[i]
+            let b = ring[i + 1]
+            let c = ring[j]
+            let d = ring[(j + 1) % n]
+            if turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0 { return .Some(a.mix(b, 0.5)) }
+        }
+    }
+    .None
+}
+
+/// Douglas-Peucker: drop every point closer than `slack` to the line without it.
+pub fn simplify(line: [Pt], slack: f64) -> Vec<Pt> {
+    let n = line.len()
+    if n < 3 { return line.to_vec() }
+    let keep: Vec<bool> = [false for i in 0..n]
+    keep[0] = true
+    keep[n - 1] = true
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some(span) {
+        let (from, to) = span
+        let far: f64 = slack
+        let at: u64 = 0
+        for i in from + 1..to {
+            let d = nearest([line[from], line[to]], line[i]).d
+            if d > far {
+                far = d
+                at = i
+            }
+        }
+        if at > 0 {
+            keep[at] = true
+            todo.push((from, at))
+            todo.push((at, to))
+        }
+    }
+    [line[i] for i in 0..n if keep[i]]
+}
+
+/// Round to a tenth of a unit, as the stage file stores it.
+pub fn tenth(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
+pub fn Pt.neat(p: Pt) -> Pt { pt(tenth(p.x), tenth(p.y)) }
+/// The line as seen from `origin`.
+pub fn shift(line: [Pt], origin: Pt) -> Vec<Pt> { [pt(p.x - origin.x, p.y - origin.y) for p in line] }

@@ -1,0 +1,270 @@
+/// Pull a rough outline onto the painted edge: a graph cut in a narrow band around it.
+namespace diorama
+
+@derive(Copy)
+priv struct Blob { mean: Rgb, size: Rgb, share: f64 }
+
+priv fn fit(inks: [Rgb]) -> Vec<Blob> {
+    let n = inks.len()
+    let k = std.num.min(5u64, n)
+    let mids: Vec<Rgb> = [inks[(2 * i + 1) * n / (2 * k)] for i in 0..k]
+    let owner: Vec<u64> = Vec.filled(n, 0u64)
+    let out: Vec<Blob> = []
+    for round in 0..8 {
+        for i in 0..n {
+            let best: f64 = 1.0e18
+            for j in 0..k {
+                let d = inks[i].gap(mids[j])
+                if d < best { best = d; owner[i] = j }
+            }
+        }
+        out.clear()
+        for j in 0..k {
+            let hits: f64 = 0.0
+            let sum = rgb(0)
+            let sq = rgb(0)
+            for i in 0..n {
+                if owner[i] != j { continue }
+                let c = inks[i]
+                hits += 1.0
+                sum = sum.plus(c, 1.0)
+                sq = Rgb { r: sq.r + c.r * c.r, g: sq.g + c.g * c.g, b: sq.b + c.b * c.b }
+            }
+            if hits == 0.0 { continue }
+            let m = Rgb { r: sum.r / hits, g: sum.g / hits, b: sum.b / hits }
+            mids[j] = m
+            out.push(Blob {
+                mean: m
+                size: Rgb { r: sq.r / hits - m.r * m.r + 12.0, g: sq.g / hits - m.g * m.g + 4.0, b: sq.b / hits - m.b * m.b + 4.0 }
+                share: hits / n.to_f64()
+            })
+        }
+    }
+    out
+}
+
+/// How badly a colour fits a set of blobs. Zero is a perfect fit.
+priv fn misfit(blobs: [Blob], c: Rgb) -> f64 {
+    let p: f64 = 1.0e-12
+    for b in blobs {
+        let u = c.r - b.mean.r
+        let v = c.g - b.mean.g
+        let w = c.b - b.mean.b
+        let e = u * u / b.size.r + v * v / b.size.g + w * w / b.size.b
+        p += b.share * std.f64.exp(-0.5 * e) / (b.size.r * b.size.g * b.size.b).sqrt()
+    }
+    -p.ln()
+}
+
+/// Steps to the eight neighbours. Direction `d` and `7 - d` are opposite.
+priv const STEPS: [(i64, i64); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+
+/// A grid of nodes with eight arcs each, plus what flows in from the source or out to the sink.
+priv struct Net { links: Vec<u32>, room: Vec<f32>, feed: Vec<f32>, drain: Vec<f32> }
+priv const NOWHERE: u32 = 0xffff_ffff
+
+/// Push flow until source and sink part, then say which nodes stay with the source.
+priv fn part(mut g: Net) -> Vec<bool> {
+    let n = g.feed.len()
+    for i in 0..n {
+        let through = g.feed[i].min(g.drain[i])
+        g.feed[i] -= through
+        g.drain[i] -= through
+    }
+    let depth: Vec<u32> = Vec.filled(n, NOWHERE)
+    let next: Vec<u8> = Vec.filled(n, 0u8)
+    let line: Vec<u32> = []
+    let trail: Vec<(u32, u8)> = []
+    loop {
+        for d in mut depth { d = NOWHERE }
+        for d in mut next { d = 0 }
+        line.clear()
+        for i in 0..n { if g.feed[i] > 1.0e-4f32 { depth[i] = 0; line.push(i.to_u32()) } }
+        let k: u64 = 0
+        let reached = false
+        while k < line.len() {
+            let i = line[k].to_u64()
+            k += 1
+            if g.drain[i] > 1.0e-4f32 { reached = true }
+            for d in 0..8 {
+                let to = g.links[i * 8 + d]
+                if to != NOWHERE && g.room[i * 8 + d] > 1.0e-4f32 && depth[to.to_u64()] == NOWHERE {
+                    depth[to.to_u64()] = depth[i] + 1
+                    line.push(to)
+                }
+            }
+        }
+        if !reached { break }
+        for from in 0..n {
+            while g.feed[from] > 1.0e-4f32 {
+                trail.clear()
+                let i = from
+                let done = false
+                loop {
+                    if g.drain[i] > 1.0e-4f32 { done = true; break }
+                    let moved = false
+                    while next[i] < 8 {
+                        let e = i * 8 + next[i].to_u64()
+                        let to = g.links[e]
+                        if to != NOWHERE && g.room[e] > 1.0e-4f32 && depth[to.to_u64()] == depth[i] + 1 {
+                            trail.push((i.to_u32(), next[i]))
+                            i = to.to_u64()
+                            moved = true
+                            break
+                        }
+                        next[i] += 1
+                    }
+                    if moved { continue }
+                    let .Some(last) = (try trail.pop()).ok() else { break }
+                    i = last.0.to_u64()
+                    next[i] += 1
+                }
+                if !done { break }
+                let push = g.feed[from].min(g.drain[i])
+                for step in trail { push = push.min(g.room[step.0.to_u64() * 8 + step.1.to_u64()]) }
+                g.feed[from] -= push
+                g.drain[i] -= push
+                for step in trail {
+                    let e = step.0.to_u64() * 8 + step.1.to_u64()
+                    g.room[e] -= push
+                    g.room[g.links[e].to_u64() * 8 + 7 - step.1.to_u64()] += push
+                }
+            }
+        }
+    }
+    [d != NOWHERE for d in depth]
+}
+
+priv fn owns(label: [u32], w: u64, name: u32, x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 || x >= w.to_i64() { return false }
+    let i = y.to_u64() * w + x.to_u64()
+    i < label.len() && label[i] == name
+}
+
+/// The outline of the largest covered piece, walked along cell edges, in stage units.
+pub fn contour(m: Mask, origin: Pt) -> Vec<Pt> {
+    let w = m.w
+    let label: Vec<u32> = Vec.filled(m.px.len(), 0u32)
+    let best: u64 = 0
+    let start: u64 = 0
+    let name: u32 = 0
+    let chosen: u32 = 0
+    for from in 0..m.px.len() {
+        if m.px[from] < 128 || label[from] != 0 { continue }
+        name += 1
+        label[from] = name
+        let piece: Vec<u64> = [from]
+        let k: u64 = 0
+        while k < piece.len() {
+            for n in around(piece[k], w, m.h) { if m.px[n] > 127 && label[n] == 0 { label[n] = name; piece.push(n) } }
+            k += 1
+        }
+        if piece.len() > best { best = piece.len(); start = from; chosen = name }
+    }
+    if best == 0 { return [] }
+    let out: Vec<Pt> = []
+    let x = (start % w).to_i64()
+    let y = (start / w).to_i64()
+    let sx = x
+    let sy = y
+    let d: u64 = 0
+    loop {
+        out.push(pt(origin.x + x.to_f64() / m.scale, origin.y + y.to_f64() / m.scale))
+        // Corner (x, y) with heading d: right, down, left, up. The piece stays on the right hand.
+        let (lx, ly, rx, ry) = if d == 0 { (x, y - 1, x, y) } else if d == 1 { (x, y, x - 1, y) } else if d == 2 { (x - 1, y, x - 1, y - 1) } else { (x - 1, y - 1, x, y - 1) }
+        if owns(label, w, chosen, lx, ly) { d = (d + 3) % 4 } else if !owns(label, w, chosen, rx, ry) { d = (d + 1) % 4 }
+        x += if d == 0 { 1 } else if d == 2 { -1 } else { 0 }
+        y += if d == 1 { 1 } else if d == 3 { -1 } else { 0 }
+        if x == sx && y == sy { break }
+    }
+    out
+}
+
+/// The outline moved onto the painted edge no more than `band` units away.
+pub fn snap(a: Art, rough: [Pt], size: Pt, band: f64) -> Vec<Pt> {
+    let b = bounds(rough).grow(band * 2.0 + 6.0)
+    let x0 = b.x0.max(0.0).floor()
+    let y0 = b.y0.max(0.0).floor()
+    let origin = pt(x0, y0)
+    let area = pt(b.x1.min(size.x).ceil() - x0, b.y1.min(size.y).ceil() - y0)
+    let m = Mask.new(area, 1.0)
+    m.polygon(shift(rough, origin), false)
+    let n = m.px.len()
+    let ink: Vec<Rgb> = [a.sample((i % m.w).to_f64() + x0 + 0.5, (i / m.w).to_f64() + y0 + 0.5).lab() for i in 0..n]
+    let within = clearance(m)
+    let rest = Mask { w: m.w, h: m.h, scale: 1.0, px: [255 - v for v in m.px] }
+    let without = clearance(rest)
+    let node: Vec<u32> = Vec.filled(n, NOWHERE)
+    let cells: Vec<u64> = []
+    for i in 0..n {
+        if within[i].to_f64() <= band && without[i].to_f64() <= band { node[i] = cells.len().to_u32(); cells.push(i) }
+    }
+    let wide = m.w.to_i64()
+    // How sharp edges are here on average sets what counts as an edge.
+    let sum: f64 = 0.0
+    for i in cells { for q in around(i, m.w, m.h) { let d = ink[i].gap(ink[q]); sum += d * d } }
+    let beta = 1.0 / (2.0 * sum / (cells.len() * 4).to_f64() + 1.0e-6)
+    let held: Vec<bool> = [v > 127 for v in m.px]
+    for round in 0..3 {
+        let near: Vec<Rgb> = []
+        let away: Vec<Rgb> = []
+        for i in 0..n {
+            if held[i] { if within[i].to_f64() < band * 3.0 || i % 3 == 0 { near.push(ink[i]) } }
+            else if without[i].to_f64() < band * 2.0 { away.push(ink[i]) }
+        }
+        if near.len() < 10 || away.len() < 10 { break }
+        let ours = fit(near)
+        let theirs = fit(away)
+        let g = Net {
+            links: Vec.filled(cells.len() * 8, NOWHERE)
+            room: Vec.filled(cells.len() * 8, 0.0f32)
+            feed: Vec.filled(cells.len(), 0.0f32)
+            drain: Vec.filled(cells.len(), 0.0f32)
+        }
+        for k in 0..cells.len() {
+            let i = cells[k]
+            g.feed[k] = misfit(theirs, ink[i]).max(0.0).to_f32()
+            g.drain[k] = misfit(ours, ink[i]).max(0.0).to_f32()
+            let x = (i % m.w).to_i64()
+            let y = (i / m.w).to_i64()
+            for d in 0..8 {
+                let (dx, dy) = STEPS[d]
+                if x + dx < 0 || y + dy < 0 || x + dx >= wide || y + dy >= m.h.to_i64() { continue }
+                let q = ((y + dy) * wide + x + dx).to_u64()
+                let e = ink[i].gap(ink[q])
+                let tie = ((8.0 + 50.0 * std.f64.exp(-beta * e * e)) / (if dx != 0 && dy != 0 { 1.4142 } else { 1.0 })).to_f32()
+                if node[q] != NOWHERE {
+                    g.links[k * 8 + d] = node[q]
+                    g.room[k * 8 + d] = tie
+                } else if m.px[q] > 127 { g.feed[k] += tie } else { g.drain[k] += tie }
+            }
+        }
+        let ours_now = part(mut g)
+        for k in 0..cells.len() { held[cells[k]] = ours_now[k] }
+    }
+    // A thin tip can lose its whole length to the cut. Give back what was drawn wherever the edge moved too far.
+    let first = Mask { w: m.w, h: m.h, scale: 1.0, px: [if h { 255u8 } else { 0u8 } for h in held] }
+    fill_islands(mut first, 60)
+    let ring = contour(first, origin)
+    if ring.len() < 8 { return rough.to_vec() }
+    for p in rough {
+        if nearest(ring, p).d <= band { continue }
+        for i in 0..n { if pt((i % m.w).to_f64() + x0 + 0.5, (i / m.w).to_f64() + y0 + 0.5).dist(p) < band * 2.0 { held[i] = m.px[i] > 127 } }
+    }
+    for i in 0..n { m.px[i] = if held[i] { 255 } else { 0 } }
+    fill_islands(mut m, 60)
+    let edge = contour(m, origin)
+    let count = edge.len()
+    if count < 8 { return rough.to_vec() }
+    // Take the stairs off, then keep the corners.
+    let soft: Vec<Pt> = []
+    for i in 0..count {
+        let sum = pt(0.0, 0.0)
+        for j in 0..5 { let q = edge[(i + count + j - 2) % count]; sum = pt(sum.x + q.x / 5.0, sum.y + q.y / 5.0) }
+        soft.push(sum)
+    }
+    soft.push(soft[0])
+    let out = simplify(soft, 0.7)
+    out.truncate(out.len() - 1)
+    [p.neat() for p in out]
+}

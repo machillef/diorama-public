@@ -1,0 +1,262 @@
+/// Pixels: masks, the painting, and a canvas that draws in stage units.
+namespace diorama
+
+/// Cover from 0 to 255 on a grid with `scale` cells per stage unit.
+pub struct Mask { pub w: u64, pub h: u64, pub scale: f64, pub px: Vec<u8> }
+
+pub fn Mask.new(size: Pt, scale: f64) -> Mask {
+    let w = (size.x * scale).ceil().to_u64()
+    let h = (size.y * scale).ceil().to_u64()
+    Mask { w, h, scale, px: Vec.filled(w * h, 0u8) }
+}
+
+/// Cover at a stage position. Outside the grid there is none.
+@inline
+pub fn Mask.at(m: Mask, p: Pt) -> u8 {
+    if p.x < 0.0 || p.y < 0.0 { return 0 }
+    let x = (p.x * m.scale).to_u64()
+    let y = (p.y * m.scale).to_u64()
+    if x >= m.w || y >= m.h { 0 } else { m.px[y * m.w + x] }
+}
+
+/// Smooth cover between cells.
+pub fn Mask.soft(m: Mask, p: Pt) -> f64 {
+    let x = (p.x * m.scale - 0.5).clamp(0.0, (m.w - 1).to_f64())
+    let y = (p.y * m.scale - 0.5).clamp(0.0, (m.h - 1).to_f64())
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let r = std.num.min(i + 1, m.w - 1)
+    let b = std.num.min(j + 1, m.h - 1)
+    let u = x - i.to_f64()
+    let v = y - j.to_f64()
+    let top = m.px[j * m.w + i].to_f64() * (1.0 - u) + m.px[j * m.w + r].to_f64() * u
+    let low = m.px[b * m.w + i].to_f64() * (1.0 - u) + m.px[b * m.w + r].to_f64() * u
+    (top * (1.0 - v) + low * v) / 255.0
+}
+
+/// Paint a polygon into the mask with smooth edges, or cut it out.
+pub fn Mask.polygon(mut m: Mask, ring: [Pt], cut: bool) {
+    if ring.len() < 3 { return }
+    let b = bounds(ring)
+    let top = (b.y0 * m.scale).floor().max(0.0).to_u64()
+    let end = std.num.min((b.y1 * m.scale).ceil().max(0.0).to_u64(), m.h)
+    let cover: Vec<f32> = Vec.filled(m.w, 0.0f32)
+    let hits: Vec<f64> = []
+    let wide = m.w.to_f64()
+    for y in top..end {
+        for c in mut cover { c = 0.0f32 }
+        for k in 0..4 {
+            let at = (y.to_f64() + (k.to_f64() + 0.5) / 4.0) / m.scale
+            hits.clear()
+            let a = ring[ring.len() - 1]
+            for q in ring {
+                if (a.y > at) != (q.y > at) { hits.push(((q.x - a.x) * (at - a.y) / (q.y - a.y) + a.x) * m.scale) }
+                a = q
+            }
+            hits.sort_by { (p: f64, q: f64) -> Ordering => if p < q { .Less } else if p > q { .Greater } else { .Equal } }
+            for n in 0..hits.len() / 2 {
+                let from = hits[2 * n].clamp(0.0, wide)
+                let to = hits[2 * n + 1].clamp(0.0, wide)
+                for x in from.to_u64()..to.ceil().to_u64() {
+                    let left = x.to_f64()
+                    cover[x] += (((left + 1.0).min(to) - left.max(from)) * 0.25).to_f32()
+                }
+            }
+        }
+        for x in 0..m.w {
+            if cover[x] <= 0.0f32 { continue }
+            let i = y * m.w + x
+            let old = m.px[i].to_f64()
+            let c = cover[x].to_f64().min(1.0)
+            m.px[i] = (if cut { old * (1.0 - c) } else { old + (255.0 - old) * c }).round().to_u8()
+        }
+    }
+}
+
+/// Three box passes, close to a Gaussian of `sigma` cells. Works on `lanes` interleaved channels.
+pub fn blur(mut px: Vec<f32>, w: u64, h: u64, lanes: u64, sigma: f64) {
+    let r = ((((4.0 * sigma * sigma + 1.0).sqrt()) - 1.0) / 2.0).round().max(1.0).to_u64()
+    let span = 1.0f32 / (2 * r + 1).to_f32()
+    let line: Vec<f32> = Vec.filled(std.num.max(w, h), 0.0f32)
+    for pass in 0..6 {
+        let across = pass % 2 == 0
+        let (rows, n, step, next) = if across { (h, w, lanes, w * lanes) } else { (w, h, w * lanes, lanes) }
+        for row in 0..rows {
+            for c in 0..lanes {
+                let base = row * next + c
+                for i in 0..n { line[i] = px[base + i * step] }
+                let sum = line[0] * (r + 1).to_f32()
+                for i in 1..=r { sum += line[std.num.min(i, n - 1)] }
+                for i in 0..n {
+                    px[base + i * step] = sum * span
+                    sum += line[std.num.min(i + r + 1, n - 1)] - line[if i > r { i - r } else { 0 }]
+                }
+            }
+        }
+    }
+}
+
+/// The painting. `sx` and `sy` are its pixels per stage unit.
+pub struct Art { pub img: image.Image, pub sx: f64, pub sy: f64 }
+
+@derive(Copy)
+pub struct Rgb { pub r: f64, pub g: f64, pub b: f64 }
+
+pub fn rgb(hex: u32) -> Rgb {
+    Rgb { r: ((hex >> 16) & 255).to_f64(), g: ((hex >> 8) & 255).to_f64(), b: (hex & 255).to_f64() }
+}
+pub fn Rgb.plus(a: Rgb, b: Rgb, k: f64) -> Rgb { Rgb { r: a.r + b.r * k, g: a.g + b.g * k, b: a.b + b.b * k } }
+
+/// Bilinear colour at a stage position.
+pub fn Art.sample(a: Art, x: f64, y: f64) -> Rgb {
+    let w = a.img.w.to_u64()
+    let h = a.img.h.to_u64()
+    let u = (x * a.sx - 0.5).clamp(0.0, (w - 1).to_f64())
+    let v = (y * a.sy - 0.5).clamp(0.0, (h - 1).to_f64())
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let fu = u - i.to_f64()
+    let fv = v - j.to_f64()
+    let right = if i + 1 < w { 4u64 } else { 0u64 }
+    let below = if j + 1 < h { w * 4 } else { 0u64 }
+    let o = (j * w + i) * 4
+    let out: [f64; 3] = [0.0; 3]
+    for c in 0..3 {
+        let top = a.img.pixels[o + c].to_f64() * (1.0 - fu) + a.img.pixels[o + right + c].to_f64() * fu
+        let low = a.img.pixels[o + below + c].to_f64() * (1.0 - fu) + a.img.pixels[o + below + right + c].to_f64() * fu
+        out[c] = top * (1.0 - fv) + low * fv
+    }
+    Rgb { r: out[0], g: out[1], b: out[2] }
+}
+
+/// Mean colour of a square of side `size` units around a position.
+pub fn Art.mean(a: Art, x: f64, y: f64, size: f64) -> Rgb {
+    let n = (size * a.sx).ceil().max(1.0).min(6.0).to_u64()
+    let sum = rgb(0)
+    for j in 0..n {
+        for i in 0..n {
+            let dx = ((i.to_f64() + 0.5) / n.to_f64() - 0.5) * size
+            let dy = ((j.to_f64() + 0.5) / n.to_f64() - 0.5) * size
+            sum = sum.plus(a.sample(x + dx, y + dy), 1.0 / (n * n).to_f64())
+        }
+    }
+    sum
+}
+
+/// Perceptual coordinates (Lab with lightness from 0 to 255), so one distance fits all colours.
+pub fn Rgb.lab(c: Rgb) -> Rgb {
+    let r = linear(c.r)
+    let g = linear(c.g)
+    let b = linear(c.b)
+    let x = lab_curve((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505)
+    let y = lab_curve(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    let z = lab_curve((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089)
+    Rgb { r: (116.0 * y - 16.0) * 2.55, g: 500.0 * (x - y), b: 200.0 * (y - z) }
+}
+priv fn lab_curve(t: f64) -> f64 { if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 } }
+pub fn linear(v: f64) -> f64 {
+    let u = v / 255.0
+    if u <= 0.04045 { u / 12.92 } else { ((u + 0.055) / 1.055).pow(2.4) }
+}
+pub fn encoded(u: f64) -> f64 { 255.0 * (if u <= 0.0031308 { u * 12.92 } else { 1.055 * u.pow(1.0 / 2.4) - 0.055 }) }
+
+/// How different two Lab colours look. Hue counts more than light, as in painted shading.
+pub fn Rgb.gap(a: Rgb, b: Rgb) -> f64 {
+    let l = (a.r - b.r) * 0.6
+    let u = (a.g - b.g) * 1.3
+    let v = (a.b - b.b) * 1.3
+    (l * l + u * u + v * v).sqrt()
+}
+
+/// An opaque picture of the part of the stage inside `box`, at `zoom` pixels per unit.
+/// `tags` are the labels already drawn, so that new ones find a free spot.
+pub struct Canvas { pub img: image.Image, pub box: Box, pub zoom: f64, pub tags: Vec<Box> }
+
+pub fn Canvas.new(box: Box, zoom: f64) -> Canvas {
+    let w = (box.w() * zoom).round().max(1.0).to_u32()
+    let h = (box.h() * zoom).round().max(1.0).to_u32()
+    Canvas { img: image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }, box, zoom, tags: [] }
+}
+pub fn Canvas.px(c: Canvas, p: Pt) -> Pt { pt((p.x - c.box.x0) * c.zoom, (p.y - c.box.y0) * c.zoom) }
+
+@inline
+pub fn Canvas.dot(mut c: Canvas, x: u64, y: u64, ink: Rgb, alpha: f64) {
+    let o = (y * c.img.w.to_u64() + x) * 4
+    let k = alpha.clamp(0.0, 1.0)
+    let r = c.img.pixels[o].to_f64()
+    let g = c.img.pixels[o + 1].to_f64()
+    let b = c.img.pixels[o + 2].to_f64()
+    c.img.pixels[o] = (r + (ink.r - r) * k).round().to_u8()
+    c.img.pixels[o + 1] = (g + (ink.g - g) * k).round().to_u8()
+    c.img.pixels[o + 2] = (b + (ink.b - b) * k).round().to_u8()
+}
+
+/// Pixel rows and columns of a box in canvas pixels, clipped to the picture.
+pub fn Canvas.clip(c: Canvas, b: Box) -> (u64, u64, u64, u64) {
+    let w = c.img.w.to_f64()
+    let h = c.img.h.to_f64()
+    (b.x0.floor().clamp(0.0, w).to_u64(), b.y0.floor().clamp(0.0, h).to_u64(),
+     b.x1.ceil().clamp(0.0, w).to_u64(), b.y1.ceil().clamp(0.0, h).to_u64())
+}
+
+/// A round-ended stroke between two stage positions, `width` pixels wide.
+pub fn Canvas.stroke(mut c: Canvas, a: Pt, b: Pt, width: f64, ink: Rgb, alpha: f64) {
+    let p = c.px(a)
+    let q = c.px(b)
+    let (x0, y0, x1, y1) = c.clip(bounds([p, q]).grow(width / 2.0 + 1.0))
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let d = nearest([p, q], pt(x.to_f64() + 0.5, y.to_f64() + 0.5)).d
+            let cover = width / 2.0 + 0.5 - d
+            if cover > 0.0 { c.dot(x, y, ink, cover.min(1.0) * alpha) }
+        }
+    }
+}
+
+pub fn Canvas.line(mut c: Canvas, line: [Pt], closed: bool, width: f64, ink: Rgb, alpha: f64) {
+    for i in 1..line.len() { c.stroke(line[i - 1], line[i], width, ink, alpha) }
+    if closed && line.len() > 2 { c.stroke(line[line.len() - 1], line[0], width, ink, alpha) }
+}
+
+/// An ellipse with radii in stage units. `soft` fades it from the middle, as a shadow.
+pub fn Canvas.oval(mut c: Canvas, at: Pt, rx: f64, ry: f64, ink: Rgb, alpha: f64, soft: bool) {
+    let p = c.px(at)
+    let u = (rx * c.zoom).max(0.5)
+    let v = (ry * c.zoom).max(0.5)
+    let (x0, y0, x1, y1) = c.clip(Box { x0: p.x - u - 1.0, y0: p.y - v - 1.0, x1: p.x + u + 1.0, y1: p.y + v + 1.0 })
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let d = std.f64.hypot((x.to_f64() + 0.5 - p.x) / u, (y.to_f64() + 0.5 - p.y) / v)
+            let k = if soft { (1.0 - d * d).max(0.0) } else { ((1.0 - d) * u.min(v) + 0.5).clamp(0.0, 1.0) }
+            if k > 0.0 { c.dot(x, y, ink, k * alpha) }
+        }
+    }
+}
+
+/// Text with a dark edge. The position is in canvas pixels, at the top left.
+pub fn Canvas.text(mut c: Canvas, x: f64, y: f64, words: str, size: f64, ink: Rgb) {
+    let wide = words.len().to_f64() * 8.0 * size
+    let left = x.clamp(1.0, (c.img.w.to_f64() - wide - 1.0).max(1.0))
+    let top = y.clamp(1.0, (c.img.h.to_f64() - 16.0 * size - 1.0).max(1.0))
+    let (x0, y0, x1, y1) = c.clip(Box { x0: left - 2.0, y0: top, x1: left + wide + 2.0, y1: top + 16.0 * size })
+    for j in y0..y1 {
+        for i in x0..x1 { c.dot(i, j, rgb(0x101820), 0.72) }
+    }
+    for n in 0..words.len() {
+        let code = words.byte(n)
+        if code <= 32 || code > 126 { continue }
+        let glyph: [u8] = GLYPHS[code.to_u64() - 32]
+        let from = left + n.to_f64() * 8.0 * size
+        let (gx0, gy0, gx1, gy1) = c.clip(Box { x0: from, y0: top, x1: from + 8.0 * size, y1: top + 16.0 * size })
+        for j in gy0..gy1 {
+            for i in gx0..gx1 {
+                let u = ((i.to_f64() + 0.5 - from) / size).max(0.0).to_u64()
+                let v = ((j.to_f64() + 0.5 - top) / size).max(0.0).to_u64()
+                if u > 7 || v > 15 { continue }
+                let h = glyph[v * 8 + u]
+                let cover = if h >= 'a' { h - 'a' + 10 } else { h - '0' }
+                if cover > 0 { c.dot(i, j, ink, cover.to_f64() / 15.0) }
+            }
+        }
+    }
+}

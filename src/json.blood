@@ -1,0 +1,142 @@
+/// JSON building, editing and the stage file's own layout: one item per line, short point lists inline.
+namespace diorama
+
+
+/// What went wrong, in words an agent can act on.
+pub struct Fault { pub code: str, pub says: str, pub hint: str = "" }
+
+pub struct Obj { keys: buf<str>, values: buf<std.json.Value> }
+pub fn obj() -> Obj { Obj { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+pub fn Obj.put(move o: Obj, key: str, move v: std.json.Value) -> Obj {
+    o.keys.push(key.clone())
+    o.values.push(move v)
+    o
+}
+pub fn Obj.done(move o: Obj) -> std.json.Value { .Object { keys: o.keys, values: o.values } }
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn flag(b: bool) -> std.json.Value { .Bool { value: b } }
+pub fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+/// A number rounded to a tenth. Whole numbers carry no fraction.
+pub fn num(x: f64) -> std.json.Value { exact(tenth(x)) }
+pub fn exact(x: f64) -> std.json.Value {
+    if x == x.round() && x.abs() < 1.0e12 { std.json.Value.from_i64(x.to_i64()) } else { std.json.Value.from_f64(x) }
+}
+pub fn list(move xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in move xs { items.push(x) }
+    .List { items }
+}
+pub fn Pt.json(p: Pt) -> std.json.Value { list([num(p.x), num(p.y)]) }
+pub fn points(line: [Pt]) -> std.json.Value { list([p.json() for p in line]) }
+pub fn Box.json(b: Box) -> std.json.Value { list([num(b.x0), num(b.y0), num(b.x1), num(b.y1)]) }
+
+/// The member `key`, or null.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> { [v.at(i) ?? .Null for i in 0..v.len()] }
+pub fn word(v: std.json.Value, key: str) -> str { at(v, key).as_str() ?? "" }
+
+/// The same object with `key` set, keeping the member order. Null removes the key.
+pub fn with(v: std.json.Value, key: str, move child: std.json.Value) -> std.json.Value {
+    let o = obj()
+    let found = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { o = (move o).put(keys.get(i), values.get(i).clone()); continue }
+            found = true
+            if !child.is_null() { o = (move o).put(key, child.clone()) }
+        }
+    }
+    if !found && !child.is_null() { o = (move o).put(key, child) }
+    (move o).done()
+}
+
+priv fn flat(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i) is .Object { .. } { return false }
+                if !flat(items.get(i)) { return false }
+            }
+            true
+        }
+        .Object { .. } => false,
+        _ => true,
+    }
+}
+
+/// An object on one line, with a space after each colon and comma between its members.
+priv fn inline(v: std.json.Value, mut out: std.bytes.Bytes) {
+    let .Object { keys, values } = v else { out.push_str(v.encode()); return }
+    out.push_byte('{')
+    for i in 0..keys.len() {
+        if i > 0 { out.push_str(", ") }
+        std.json.push_str(mut out, keys.get(i))
+        out.push_str(": ")
+        inline(values.get(i), mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn write(v: std.json.Value, depth: u64, mut out: std.bytes.Bytes) {
+    match v {
+        .Object { keys, values } => {
+            // An item with an id stays on one line when it is short, so diffs read well.
+            let line = v.encode()
+            if depth > 0 && line.len() <= 100 && !line.contains("},{") {
+                inline(v, mut out)
+                return
+            }
+            if keys.len() == 0 { out.push_str("{}"); return }
+            out.push_str("{\n")
+            for i in 0..keys.len() {
+                indent(depth + 1, mut out)
+                std.json.push_str(mut out, keys.get(i))
+                out.push_str(": ")
+                write(values.get(i), depth + 1, mut out)
+                out.push_str(if i + 1 < keys.len() { ",\n" } else { "\n" })
+            }
+            indent(depth, mut out)
+            out.push_byte('}')
+        }
+        .List { items } => {
+            if flat(v) { wrap(v, depth, mut out); return }
+            out.push_str("[\n")
+            for i in 0..items.len() {
+                indent(depth + 1, mut out)
+                write(items.get(i), depth + 1, mut out)
+                out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" })
+            }
+            indent(depth, mut out)
+            out.push_byte(']')
+        }
+        _ => out.push_str(v.encode()),
+    }
+}
+priv fn indent(depth: u64, mut out: std.bytes.Bytes) { for _ in 0..depth { out.push_str("  ") } }
+
+/// A list of points, broken only when it gets long.
+priv fn wrap(v: std.json.Value, depth: u64, mut out: std.bytes.Bytes) {
+    let parts = [x.encode() for x in items(v)]
+    out.push_byte('[')
+    let used: u64 = 0
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str(", ") }
+        if used + parts[i].len() > 110 {
+            out.push_byte('\n')
+            indent(depth + 1, mut out)
+            used = 0
+        }
+        out.push_str(parts[i])
+        used += parts[i].len() + 2
+    }
+    out.push_byte(']')
+}
+
+/// The text a stage file holds.
+pub fn pretty(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write(v, 0, mut out)
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}

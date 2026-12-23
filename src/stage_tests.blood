@@ -1,0 +1,19 @@
+namespace diorama
+
+priv const SMALL: str = "{\"diorama\":1,\"image\":\"a.png\",\"size\":[100,50],\"paths\":[{\"id\":\"a\",\"points\":[[0,10],[90,10]]}]}"
+
+test "stage reads, writes and reads back" {
+    let v = std.json.Value.parse(SMALL)?
+    let s = read_stage(v)?
+    assert s.paths[0].points.len() == 2 && s.paths[0].enter == "hidden"
+    assert std.json.Value.parse(pretty(v))?.encode() == v.encode()
+}
+
+test "stage names the place of a mistake" {
+    let v = std.json.Value.parse(SMALL.replace("[90,10]", "[90]"))?
+    let says = try { read_stage(v)?; "" } catch { Fault { says, .. } => says }
+    assert says.starts_with("paths[0].points[1]: expected a position")
+    let typo = std.json.Value.parse(SMALL.replace("points", "pints"))?
+    let why = try { read_stage(typo)?; "" } catch { Fault { says, .. } => says }
+    assert why.contains("unknown key \"pints\"")
+}

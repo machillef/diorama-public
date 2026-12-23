@@ -1,0 +1,65 @@
+/// The MCP server: JSON-RPC, one message on each line. The stage stays open between calls.
+namespace diorama
+
+const WELCOME: str = "Diorama turns one painting into a 2.5D stage that game units can walk on. Call guide once before your first stage. Then open, edit in small steps, look at the picture each edit returns, and check. Every edit can be undone."
+
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let session = Session.new()
+    let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 33554432 })
+    try {
+        while lines.next_line_bytes()? is .Some(raw) {
+            let v = (try std.json.Value.parse(std.text.from_utf8_lossy(raw))).ok() ?? .Null
+            let answer = respond(mut session, v)
+            if answer is .Some(a) { std.sys.Stdio.write_out("${a.encode()}\n")? }
+        }
+        0
+    } catch { _ => 1 }
+}
+
+priv fn rpc_error(id: std.json.Value, code: i64, says: str) -> Option<std.json.Value> {
+    .Some(obj().put("jsonrpc", text("2.0")).put("id", id.clone()).put("error", obj().put("code", std.json.Value.from_i64(code)).put("message", text(says)).done()).done())
+}
+
+/// The answer to one message. Notifications get none.
+pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, std.tasks.Tasks } {
+    if !v.is_object() { return rpc_error(.Null, -32700, "this line is not a JSON-RPC message") }
+    let id = at(v, "id")
+    let method = word(v, "method")
+    if id.is_null() { return .None }
+    let params = at(v, "params")
+    let result: std.json.Value = .Null
+    if method == "initialize" {
+        let asked = word(params, "protocolVersion")
+        result = obj().put("protocolVersion", text(if asked == "" { "2025-06-18" } else { asked }))
+            .put("capabilities", obj().put("tools", obj().done()).done())
+            .put("serverInfo", obj().put("name", text("diorama")).put("version", text("0.1.0")).done())
+            .put("instructions", text(WELCOME)).done()
+    } else if method == "ping" { result = obj().done() }
+    else if method == "tools/list" {
+        let all: Vec<std.json.Value> = []
+        for t in tools() {
+            let reads = t.name == "look" || t.name == "check" || t.name == "probe" || t.name == "guide"
+            all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t.args))
+                .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(false)).put("openWorldHint", flag(false)).done()).done())
+        }
+        result = obj().put("tools", list(all)).done()
+    } else if method == "tools/call" {
+        let args = at(params, "arguments")
+        if args.is_null() { args = obj().done() }
+        result = call(mut s, word(params, "name"), args)
+    } else { return rpc_error(id, -32601, "unknown method $method") }
+    .Some(obj().put("jsonrpc", text("2.0")).put("id", id).put("result", result).done())
+}
+
+priv fn say_block(words: str) -> std.json.Value { obj().put("type", text("text")).put("text", text(words)).done() }
+
+priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let reply = run(mut s, name, args)?
+        let blocks: Vec<std.json.Value> = [say_block(if name == "guide" { word(reply.data, "guide") } else { reply.data.encode() })]
+        if reply.picture is .Some(shot) {
+            blocks.push(obj().put("type", text("image")).put("data", text(std.enc.base64_str(encode(shot, true)?, std.enc.Base64.Standard))).put("mimeType", text("image/jpeg")).done())
+        }
+        obj().put("content", list(blocks)).done()
+    } catch { Fault { code, says, hint } => obj().put("content", list([say_block(problem(code, says, hint).encode())])).put("isError", flag(true)).done() }
+}

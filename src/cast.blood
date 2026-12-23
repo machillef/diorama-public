@@ -1,0 +1,139 @@
+/// Who walks the stage: a game's own sprites, or a plain walker when there is no cast file.
+namespace diorama
+
+pub struct Unit { pub id: str, pub row: u64, pub size: f64, pub stride: f64, pub speed: f64, pub shadow: Pt, pub hover: f64 }
+pub struct Prop { pub id: str, pub row: u64, pub col: u64, pub size: f64, pub foot: f64 }
+/// Each unit has a row of 24 square cells: 8 side poses, 8 walking away, 8 walking towards us.
+pub struct Cast { pub sheet: image.Image, pub cell: u64, pub foot: f64, pub units: Vec<Unit>, pub pad: Option<Prop>, pub towers: Vec<Prop> }
+
+/// A plain wooden walker in the same 24 poses, so a stage can be judged before any game art exists.
+pub fn plain_cast(unit: Pt) -> Cast {
+    let cell: u64 = 96
+    let sheet = image.Image { w: (cell * 24).to_u32(), h: cell.to_u32(), pixels: Vec.filled(cell * 24 * cell * 4, 0u8) }
+    for pose in 0..24 {
+        let turn = pose / 8
+        let swing = ((pose % 8).to_f64() * 0.7853982).sin()
+        let wide = (unit.x / unit.y).clamp(0.3, 1.2) * 30.0
+        let reach = if turn == 0 { 15.0 } else { 3.0 }
+        let gap = if turn == 0 { 2.0 } else { 7.0 }
+        let near = if turn == 0 { swing * reach } else { gap }
+        let far = if turn == 0 { -swing * reach } else { -gap }
+        let up = if swing > 0.0 { swing * 7.0 } else { 0.0 }
+        let down = if swing < 0.0 { -swing * 7.0 } else { 0.0 }
+        let limbs: [(f64, f64, f64, f64, f64, u32); 7] = [
+            (48.0 - gap, 52.0, 48.0 + far, 82.0 - down, 6.0, 0x5b3d2a),
+            (48.0 - wide * 0.45, 36.0, 48.0 - wide * 0.55 + near * 0.6, 56.0, 4.5, 0x7a5236),
+            (48.0 + gap, 52.0, 48.0 + near, 82.0 - up, 6.0, 0x74502f),
+            (48.0, 36.0, 48.0, 52.0, wide * 0.5, 0xd9823b),
+            (48.0 + wide * 0.45, 36.0, 48.0 + wide * 0.55 + far * 0.6, 56.0, 4.5, 0x9a6a42),
+            (48.0, 17.0, 48.0, 19.0, 11.0, 0xf0c896),
+            (if turn == 0 { 56.0 } else { 48.0 }, 19.0, if turn == 0 { 57.0 } else { 49.0 }, 20.0, if turn == 1 { 0.0 } else { 2.6 }, 0x3a2418),
+        ]
+        for (x0, y0, x1, y1, r, hex) in limbs {
+            if r <= 0.0 { continue }
+            let ink = rgb(hex)
+            for y in 0..cell {
+                for x in 0..cell {
+                    let d = nearest([pt(x0, y0), pt(x1, y1)], pt(x.to_f64() + 0.5, y.to_f64() + 0.5)).d
+                    let cover = (r + 1.8 - d).clamp(0.0, 1.0)
+                    if cover <= 0.0 { continue }
+                    // A dark rim keeps the figure readable on any ground.
+                    let k = (r + 0.4 - d).clamp(0.0, 1.0)
+                    let o = (y * cell * 24 + pose * cell + x) * 4
+                    let rim: [f64; 3] = [40.0 + (ink.r - 40.0) * k, 28.0 + (ink.g - 28.0) * k, 24.0 + (ink.b - 24.0) * k]
+                    let old = sheet.pixels[o + 3].to_f64() / 255.0
+                    let full = cover + old * (1.0 - cover)
+                    for c in 0..3 { sheet.pixels[o + c] = ((rim[c] * cover + sheet.pixels[o + c].to_f64() * old * (1.0 - cover)) / full).round().to_u8() }
+                    sheet.pixels[o + 3] = (full * 255.0).round().to_u8()
+                }
+            }
+        }
+    }
+    let size = unit.y * 96.0 / 82.0
+    Cast {
+        sheet, cell, foot: 88.0 / 96.0, pad: .None, towers: []
+        units: [Unit { id: "walker", row: 0, size, stride: unit.y * 0.8, speed: unit.y * 1.4, shadow: pt(unit.x / size, 0.24), hover: 0.0 }]
+    }
+}
+
+priv fn read_prop(v: std.json.Value, at: str) -> Prop fails { Fault } {
+    known(v, at, ["id", "row", "col", "size", "foot"])?
+    Prop {
+        id: read_str(v, "id", at)?, row: read_num(v, "row", at, 0.0)?.to_u64(), col: read_num(v, "col", at, 0.0)?.to_u64()
+        size: read_num(v, "size", at, 100.0)?, foot: read_num(v, "foot", at, 0.8)?
+    }
+}
+
+priv fn Prop.within(p: Prop, sheet: image.Image, cell: u64) fails { Fault } {
+    if (p.row + 1) * cell > sheet.h.to_u64() || (p.col + 1) * cell > sheet.w.to_u64() {
+        fail Fault { code: "bad_cast", says: "cast ${p.id}: the sheet has no cell at row ${p.row}, column ${p.col}", hint: "Rows and columns count from 0, in cells of $cell px." }
+    }
+}
+
+/// Read a cast document. The caller supplies the sheet picture.
+pub fn read_cast(v: std.json.Value, move sheet: image.Image) -> Cast fails { Fault } {
+    known(v, "cast", ["diorama_cast", "name", "sheet", "cell", "foot", "units", "pad", "towers", "note"])?
+    let units: Vec<Unit> = []
+    for i in 0..at_key(v, "units").len() {
+        let one = at_key(v, "units").at(i) ?? .Null
+        let here = "cast.units[$i]"
+        known(one, here, ["id", "row", "size", "stride", "speed", "shadow", "hover"])?
+        let size = read_num(one, "size", here, 62.0)?
+        units.push(Unit {
+            id: read_str(one, "id", here)?, row: read_num(one, "row", here, i.to_f64())?.to_u64(), size
+            stride: read_num(one, "stride", here, size * 0.8)?.max(1.0), speed: read_num(one, "speed", here, 90.0)?
+            shadow: if at_key(one, "shadow").is_null() { pt(1.0, 0.3) } else { to_pt(at_key(one, "shadow"), "$here.shadow")? }
+            hover: read_num(one, "hover", here, 0.0)?
+        })
+    }
+    if units.len() == 0 { fail Fault { code: "bad_cast", says: "cast.units: needs at least one unit" } }
+    let cell = read_num(v, "cell", "cast", 144.0)?.max(1.0).to_u64()
+    for u in units {
+        if (u.row + 1) * cell > sheet.h.to_u64() || cell * 24 > sheet.w.to_u64() {
+            fail Fault { code: "bad_cast", says: "cast unit ${u.id}: the sheet has no row ${u.row} of 24 cells of $cell px" }
+        }
+    }
+    let towers: Vec<Prop> = []
+    for i in 0..at_key(v, "towers").len() { towers.push(read_prop(at_key(v, "towers").at(i) ?? .Null, "cast.towers[$i]")?) }
+    let pad: Option<Prop> = if at_key(v, "pad").is_null() { .None } else { .Some(read_prop(at_key(v, "pad"), "cast.pad")?) }
+    for p in towers { p.within(sheet, cell)? }
+    if pad is .Some(p) { p.within(sheet, cell)? }
+    Cast { sheet, cell, foot: read_num(v, "foot", "cast", 0.86)?, units, pad, towers }
+}
+
+/// One unit on the road. `side` moves it across the path, positive to its right.
+pub struct Walker { pub path: u64, pub s: f64, pub unit: u64, pub side: f64 }
+
+pub fn Walker.foot(w: Walker, st: Stage) -> Pt {
+    let line = st.paths[w.path].points
+    let p = along(line, w.s)
+    if w.side == 0.0 { return p }
+    let a = along(line, w.s - 3.0)
+    let b = along(line, w.s + 3.0)
+    let span = a.dist(b).max(0.001)
+    pt(p.x - (b.y - a.y) / span * w.side, p.y + (b.x - a.x) / span * w.side)
+}
+
+/// Whether a layer stands in front of feet at `foot`.
+pub fn hides(l: Layer, foot: Pt) -> bool {
+    match l.kind { .Front => true, .Back => false, .Occluder => foot.y < level(l.base, foot.x) }
+}
+
+/// A layer's cover on its own small grid.
+pub struct Cut { pub at: Pt, pub mask: Mask }
+pub fn cut_layer(l: Layer, scale: f64) -> Cut {
+    let b = bounds(l.outline).grow(1.0)
+    let at = pt(b.x0.floor(), b.y0.floor())
+    let m = Mask.new(pt((b.x1 - at.x).max(1.0), (b.y1 - at.y).max(1.0)), scale)
+    m.polygon(shift(l.outline, at), false)
+    for hole in l.holes { m.polygon(shift(hole, at), true) }
+    if l.soft > 0.0 {
+        let deep = clearance(m)
+        for i in 0..m.px.len() { m.px[i] = (m.px[i].to_f64() * (deep[i].to_f64() / l.soft).min(1.0)).round().to_u8() }
+    }
+    Cut { at, mask: m }
+}
+pub fn Cut.cover(c: Cut, p: Pt) -> f64 {
+    let q = pt(p.x - c.at.x, p.y - c.at.y)
+    if q.x < 0.0 || q.y < 0.0 || q.x * c.mask.scale >= c.mask.w.to_f64() || q.y * c.mask.scale >= c.mask.h.to_f64() { 0.0 } else { c.mask.soft(q) }
+}

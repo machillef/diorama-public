@@ -1,0 +1,110 @@
+/// The command line. It turns words into the arguments of a command, runs it, and prints JSON.
+namespace diorama
+
+const USAGE: str = "Diorama turns one painting into a 2.5D stage that game units can walk on.
+
+  diorama guide                      how a stage works, step by step. Read this first.
+  diorama COMMAND --help             every argument of a command
+  diorama COMMAND STAGE [--argument value ...]
+  diorama mcp                        the same commands as an MCP server on stdin and stdout
+
+"
+const NOTES: str = "
+Values: lists take JSON or commas: --box 0,0,400,300  --show ground,paths  --at '[[10,20],[30,40]]'
+        a flag needs no value: --units
+        --changes takes JSON, @file.json, or - for stdin
+Answers are JSON on stdout. Failures are {\"error\": {code, says, hint}} with exit code 1.
+Pictures go to --out, or to .diorama/look.png beside the stage; the answer names the file.
+
+Example:
+  diorama open stages/pass.json --image art/pass.png --size 1920,1080
+  diorama look stages/pass.json --box 0,200,500,600 --grid 50 --out close.png
+  diorama edit stages/pass.json --changes '[{\"do\":\"set\",\"ground\":{\"seeds\":[[300,380],[900,560]]}},
+      {\"do\":\"put\",\"kind\":\"path\",\"id\":\"upper\",\"through\":[[200,311],[700,555],[1761,543]]}]'
+  diorama check stages/pass.json
+"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { std.tasks.PoolTasks } { command(std.os.args()) }
+}
+
+priv fn command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    if args.len() > 0 && args[0] == "mcp" { return serve() }
+    if args.len() == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        if args.len() > 1 { return about(args[1]) }
+        let out = USAGE.clone()
+        for t in tools() {
+            out.push("  ${t.name}")
+            for _ in t.name.len()..8 { out.push(" ") }
+            out.push("${t.says}\n")
+        }
+        out.push(NOTES)
+        return say(out, 0)
+    }
+    for a in args { if a == "--help" || a == "-h" { return about(args[0]) } }
+    if args[0] == "guide" { return say(plain(GUIDE), 0) }
+    try {
+        let given = read_args(args)?
+        let session = Session.new()
+        let reply = run(mut session, args[0], given)?
+        if reply.picture is .Some(shot) && word(given, "out") == "" {
+            let file = std.path.join(std.path.join(std.path.parent(word(given, "stage")) ?? "", ".diorama"), "look.png")
+            save(file, encode(shot, false)?)?
+            reply.data = with(reply.data, "picture", text(file))
+        }
+        say(pretty(reply.data), 0)
+    } catch { Fault { code, says, hint } => say(pretty(obj().put("error", problem(code, says, hint)).done()), 1) }
+}
+
+pub fn problem(code: str, says: str, hint: str) -> std.json.Value {
+    let o = obj().put("code", text(code)).put("says", text(says))
+    if hint != "" { o = (move o).put("hint", text(hint)) }
+    (move o).done()
+}
+priv fn say(words: str, code: u8) -> u8 needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(words)?; code } catch { std.sys.IoError { .. } => 1 } }
+priv fn about(name: str) -> u8 needs { std.sys.Stdio } { try { say(help(tool(name)?), 0) } catch { Fault { says, hint, .. } => say("$says\n$hint\n", 1) } }
+
+priv fn read_args(args: [str]) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    let t = tool(args[0])?
+    let o = obj()
+    let i: u64 = 1
+    while i < args.len() {
+        let one = args[i].clone()
+        i += 1
+        if !one.starts_with("--") {
+            if i > 2 { fail Fault { code: "bad_argument", says: "unexpected word \"$one\"", hint: "Only the stage comes without a name. Everything else is --argument value." } }
+            o = (move o).put("stage", text(one))
+            continue
+        }
+        let name = one[2..].clone()
+        let kind = for a in t.args { if a.name == name { break a.kind.replace("!", "").clone() } } else {
+            fail Fault { code: "bad_argument", says: "${t.name} has no argument --$name", hint: "Arguments: ${std.text.join(["--${a.name}" for a in t.args], ", ")}" }
+        }
+        if kind == "flag" && (i >= args.len() || args[i].starts_with("--")) { o = (move o).put(name, flag(true)); continue }
+        if i >= args.len() { fail Fault { code: "bad_argument", says: "--$name needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        o = (move o).put(name, read_value(v, kind)?)
+    }
+    (move o).done()
+}
+
+priv fn read_value(v: str, kind: str) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    if kind == "text" { return text(v) }
+    let body = v.clone()
+    if v == "-" {
+        body = (try { std.sys.Stdio.read_all_bytes(16777216)?.to_str() ?? "" } catch { std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read stdin" } })
+    } else if v.starts_with("@") { let file = v[1..].clone()
+        body = read_text(file)? }
+    let parsed = (try std.json.Value.parse(body)).ok()
+    if kind == "words" && !(if parsed is .Some(p) { p.is_array() } else { false }) { return list([text(w) for w in body.replace(" ", ",").split(",") if w != ""]) }
+    if parsed is .Some(p) {
+        // One change or one position may come without its outer list.
+        if kind == "changes" && p.is_object() { return list([p.clone()]) }
+        if kind == "points" && p.is_array() && (p.at(0) ?? .Null).is_number() { return list([p.clone()]) }
+        return p
+    }
+    let row = (try std.json.Value.parse("[$body]")).ok()
+    if row is .Some(p) { return if kind == "points" { list([p.clone()]) } else { p } }
+    parse(body, if v == body { "the value of this argument" } else { v })?
+}

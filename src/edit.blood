@@ -1,0 +1,283 @@
+/// Changes to a stage, and the way back from them.
+namespace diorama
+
+/// The object that holds a kind's list, and the list's name.
+priv fn home(kind: str) -> (str, str) fails { Fault } {
+    for (word, holder, listed) in KINDS { if word == kind { return (holder.clone(), listed.clone()) } }
+    fail Fault { code: "bad_argument", says: "unknown kind \"$kind\"", hint: "Kinds: ${std.text.join([k.0.clone() for k in KINDS], ", ")}" }
+}
+priv fn listed(doc: std.json.Value, holder: str, key: str) -> std.json.Value { if holder == "" { at(doc, key) } else { at(at(doc, holder), key) } }
+priv fn put_list(doc: std.json.Value, holder: str, key: str, move v: std.json.Value) -> std.json.Value {
+    let kept: std.json.Value = if v.len() == 0 { .Null } else { v }
+    if holder == "" { return with(doc, key, kept) }
+    let inner = at(doc, holder)
+    if inner.is_null() { inner = obj().done() }
+    with(doc, holder, with(inner, key, kept))
+}
+priv fn position(all: [std.json.Value], id: str) -> Option<u64> { for i in 0..all.len() { if word(all[i], "id") == id { break .Some(i) } } else { .None } }
+
+/// What one change did, for the answer.
+priv struct Deed { item: str, did: str, note: str }
+
+priv fn shifted(v: std.json.Value, by: Pt, from: u64, to: u64) -> std.json.Value fails { Fault } {
+    let line = to_line(v, "points", 1)?
+    for i in 0..line.len() { if i >= from && i <= to { line[i] = pt(line[i].x + by.x, line[i].y + by.y) } }
+    points(line)
+}
+
+/// One change applied to the document. `s` is the stage as it was before the whole edit.
+priv fn apply(doc: std.json.Value, c: std.json.Value, s: Scene, at_word: str) -> (std.json.Value, Deed) fails { Fault } {
+    fits(c, change_fields(), at_word)?
+    let what = word(c, "do")
+    if what == "set" {
+        let out = doc.clone()
+        let names: Vec<str> = []
+        for key in ["name", "image", "detail", "cast", "unit", "pad", "ground", "water", "note"] {
+            let v = at(c, key)
+            if v.is_null() { continue }
+            names.push(key.clone())
+            if key == "ground" || key == "water" {
+                known(v, "$at_word.$key", ["seeds", "spread"])?
+                let inner = at(doc, key)
+                if inner.is_null() { inner = obj().done() }
+                for part in ["seeds", "spread"] { if !at(v, part).is_null() { inner = with(inner, part, at(v, part)) } }
+                v = inner
+            }
+            out = with(out, key, v)
+        }
+        if names.len() == 0 { fail Fault { code: "bad_argument", says: "$at_word: set changes nothing", hint: "Give name, image, detail, cast, unit, pad, ground or water." } }
+        let item = if names.len() == 1 && (names[0] == "ground" || names[0] == "water") { names[0].clone() } else { "stage" }
+        return (out, Deed { item, did: "set ${std.text.join(names, ", ")}", note: "" })
+    }
+    let kind = word(c, "kind")
+    let id = word(c, "id")
+    if kind == "" || id == "" { fail Fault { code: "bad_argument", says: "$at_word: $what needs kind and id" } }
+    let (holder, key) = home(kind)?
+    let all = items(listed(doc, holder, key))
+    let place = position(all, id)
+    let item = "$kind $id"
+    if what == "drop" || what == "move" {
+        let .Some(i) = place else { fail Fault { code: "no_item", says: "$at_word: there is no $item", hint: "Its kind has: ${std.text.join([word(x, "id") for x in all], ", ")}" } }
+        if what == "drop" {
+            let rest: Vec<std.json.Value> = []
+            for k in 0..all.len() { if k != i { rest.push(all[k].clone()) } }
+            return (put_list(doc, holder, key, list(rest)), Deed { item, did: "dropped", note: "" })
+        }
+        let by = to_pt(at(c, "by"), "$at_word.by")?
+        let span = pt(0.0, 1.0e9)
+        if !at(c, "only").is_null() { span = to_pt(at(c, "only"), "$at_word.only")? }
+        let whole = at(c, "only").is_null()
+        let one = all[i].clone()
+        for part in ["points", "outline"] { if !at(one, part).is_null() { one = with(one, part, shifted(at(one, part), by, span.x.max(0.0).to_u64(), span.y.max(0.0).to_u64())?) } }
+        if whole {
+            if !at(one, "base").is_null() { one = with(one, "base", shifted(at(one, "base"), by, 0, 100000)?) }
+            for part in ["at", "stand"] { if !at(one, part).is_null() { let p = to_pt(at(one, part), part)?; one = with(one, part, pt(p.x + by.x, p.y + by.y).json()) } }
+            let holes: Vec<std.json.Value> = []
+            for h in items(at(one, "holes")) { holes.push(shifted(h, by, 0, 100000)?) }
+            if holes.len() > 0 { one = with(one, "holes", list(holes)) }
+        }
+        all[i] = one
+        return (put_list(doc, holder, key, list(all)), Deed { item, did: "moved by ${by.x}, ${by.y}", note: "" })
+    }
+    if what != "put" { fail Fault { code: "bad_argument", says: "$at_word: unknown do \"$what\"", hint: "Use put, drop, move or set." } }
+
+    let one = if place is .Some(i) { all[i].clone() } else { obj().put("id", text(id)).done() }
+    let allowed = if kind == "path" { ["points", "through", "exact", "width", "enter", "leave", "note", ""] }
+        else if kind == "layer" { ["outline", "holes", "snap", "order", "base", "depth", "soft", "note"] }
+        else if kind == "site" { ["at", "size", "stand", "note", "", "", "", ""] }
+        else if kind == "anchor" { ["at", "note", "", "", "", "", "", ""] }
+        else if kind == "stream" { ["points", "note", "", "", "", "", "", ""] }
+        else if kind == "fall" { ["points", "width", "note", "", "", "", "", ""] }
+        else { ["outline", "note", "", "", "", "", "", ""] }
+    let note: str = ""
+    if c is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            if name == "do" || name == "kind" || name == "id" || name == "only" { continue }
+            if !has(allowed, name) {
+                fail Fault { code: "bad_argument", says: "$at_word: a $kind has no \"$name\"", hint: "It takes: ${std.text.join([a.clone() for a in allowed if a != ""], ", ")}" }
+            }
+            if name == "through" || name == "snap" || name == "exact" { continue }
+            if (name == "points" || name == "outline") && !at(c, "only").is_null() {
+                let span = to_pt(at(c, "only"), "$at_word.only")?
+                let old = items(at(one, name))
+                if span.x < 0.0 || span.y < span.x || span.y >= old.len().to_f64() { fail Fault { code: "bad_argument", says: "$at_word: only must be [first, last] within 0 to ${old.len().to_i64() - 1}", hint: "look with item \"$item\" lists its points." } }
+                let row: Vec<std.json.Value> = []
+                for k in 0..span.x.to_u64() { row.push(old[k].clone()) }
+                for p in items(values.get(i)) { row.push(p.clone()) }
+                for k in span.y.to_u64() + 1..old.len() { row.push(old[k].clone()) }
+                one = with(one, name, list(row))
+                continue
+            }
+            one = with(one, if name == "order" { "kind" } else { name }, values.get(i).clone())
+        }
+    }
+    if !at(c, "through").is_null() {
+        let stops = to_line(at(c, "through"), "$at_word.through", 2)?
+        let st = read_stage(doc)?
+        let same = at(doc, "ground").encode() == at(s.doc, "ground").encode()
+        let exact = truth(c, "exact")
+        let line = if same { route(s.ground, stops, exact) } else { route(grow(s.soft, st.ground, st.size, 200), stops, exact) }
+        let off: f64 = 0.0
+        for p in stops { off = off.max(nearest(line, p).d) }
+        note = "${line.len()} points, ${length(line).round().to_i64()} units long"
+        if off > 3.0 { note.push(", up to ${tenth(off)} units from your stops. Give exact to pass right through them") }
+        one = with(one, "points", points(line))
+    }
+    if !at(c, "snap").is_null() {
+        let rough = to_line(at(one, "outline"), "$at_word.outline", 3)?
+        if self_crossing(rough) is .Some(p) { fail Fault { code: "bad_argument", says: "$at_word: the outline crosses itself near ${p.x.round()}, ${p.y.round()}", hint: "Give the points in order around the edge." } }
+        let far = read_num(c, "snap", at_word, 6.0)?.clamp(1.0, 40.0)
+        let shown_points = snap(s.paint(), rough, s.stage.size, far)
+        let most: f64 = 0.0
+        for p in rough { let ring = shown_points.clone(); ring.push(shown_points[0]); most = most.max(nearest(ring, p).d) }
+        note = "snapped to ${shown_points.len()} points, up to ${tenth(most)} units from yours"
+        one = with(one, "outline", points(shown_points))
+    }
+    let did = if place.is_some() { "changed" } else { "added" }
+    if place is .Some(i) { all[i] = one } else { all.push(one) }
+    (put_list(doc, holder, key, list(all)), Deed { item, did, note })
+}
+
+// History: every state of the file, and which one is current. It sits beside the stage in .diorama.
+priv fn beside(path: str, what: str) -> str { std.path.join(std.path.join(std.path.parent(path) ?? "", ".diorama"), "${tail_of(path, "/")}.$what") }
+priv const KEPT: u64 = 60
+
+priv struct History { at: u64, states: Vec<(str, str)> }
+
+/// The history, made to end at `body`. Text changed by hand or by git becomes a state of its own.
+priv fn remember(path: str, body: str) -> History needs { std.sys.Fs } {
+    let h = History { at: 0, states: [] }
+    let file = beside(path, "history")
+    let v = (try { parse(read_text(file)?, file)? } catch { Fault { .. } => std.json.Value.Null })
+    for one in items(at(v, "states")) { h.states.push((word(one, "did"), word(one, "text"))) }
+    if h.states.len() == 0 { h.states.push(("start", body.clone())); return h }
+    h.at = std.num.min(at(v, "at").as_u64() ?? 0, h.states.len() - 1)
+    if h.states[h.at].1 != body {
+        h.states.truncate(h.at + 1)
+        h.states.push(("changed outside Diorama", body.clone()))
+        h.at += 1
+    }
+    h
+}
+priv fn History.save(h: History, path: str) needs { std.sys.Fs } fails { Fault } {
+    let skip = if h.states.len() > KEPT { h.states.len() - KEPT } else { 0u64 }
+    let states: Vec<std.json.Value> = []
+    for i in skip..h.states.len() { states.push(obj().put("did", text(h.states[i].0)).put("text", text(h.states[i].1)).done()) }
+    save(beside(path, "history"), obj().put("at", count(if h.at > skip { h.at - skip } else { 0 })).put("states", list(states)).done().encode())?
+}
+
+/// Hold the stage for one read and write, so two agents never overwrite each other.
+pub fn alone(mut s: Session, path: str, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    if name != "open" && !exists(path) { fail Fault { code: "no_file", says: "cannot read $path", hint: "Check the path, or make a new stage with open and image." } }
+    let file = beside(path, "lock")
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+        std.sys.Fs.with_lock(file, std.os.FlockMode.Exclusive, || {
+            if name == "open" { create(path, args)?; summary(s, enter(mut s, path)?) } else if name == "undo" { undo(mut s, path, args)? } else { edit(mut s, path, args)? }
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail Fault { code: "no_lock", says: "cannot lock $file" },
+        _ => ?,
+    }
+}
+
+priv fn stale(now: str, want: str) -> Fault {
+    Fault { code: "stale", says: "the stage is at revision $now, not $want", hint: "Somebody changed it. Look again, then repeat the edit without rev or with the new one." }
+}
+
+priv fn edit(mut s: Session, path: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let known_rev = if s.path == path { s.checked.clone() } else { "" }
+    let was = enter(mut s, path)?
+    let old = s.findings.clone()
+    let elsewhere = known_rev != "" && known_rev != was.rev
+    let want = word(args, "rev")
+    if want != "" && want != was.rev { fail stale(was.rev, want) }
+    let doc = was.doc.clone()
+    let deeds: Vec<Deed> = []
+    let changes = items(at(args, "changes"))
+    if changes.len() == 0 { fail Fault { code: "bad_argument", says: "edit: changes is empty" } }
+    for i in 0..changes.len() {
+        let (next, deed) = apply(doc, changes[i], was, "changes[$i]")?
+        doc = next
+        deeds.push(deed)
+    }
+    let stage = read_stage(doc)?
+    let body = pretty(doc)
+    // Where to look: every changed item, before and after.
+    let area: Option<Box> = .None
+    let show: Vec<str> = []
+    for d in deeds {
+        for st in [true, false] {
+            let b: Option<Box> = (try item_box(if st { stage } else { was.stage }, d.item)).ok()
+            if b is .Some(x) { area = .Some(if area is .Some(a) { a.join(x) } else { x }) }
+        }
+        let kind = d.item[0..d.item.find(" ") ?? d.item.len()]
+        let lane = if kind == "path" { "paths" } else if kind == "layer" { "layers" } else if kind == "site" { "sites" } else if kind == "anchor" { "anchors" }
+            else if kind == "deck" || kind == "hole" || kind == "ground" { "ground" } else if kind == "stage" { "" } else { "water" }
+        if lane != "" && !has(show, lane) { show.push(lane.clone()) }
+    }
+    let read = was.rev.clone()
+    let scene = build(path, body, .Some(was))?
+    let dry = truth(args, "dry")
+    if !dry {
+        // The lock holds other Diorama writers back, not a text editor.
+        let there = read_text(path)?
+        if revision(there) != read { fail stale(revision(there), read) }
+        let h = remember(path, there)
+        h.states.truncate(h.at + 1)
+        h.states.push((std.text.join(["${d.item}: ${d.did}" for d in deeds], "; "), body.clone()))
+        h.at += 1
+        // History first: if the stage cannot be written, the next edit finds the old text and keeps it.
+        h.save(path)?
+        save(path, body)?
+    }
+    let now = check(scene)
+    let fresh = [f.json() for f in now if !(for g in old { if f.same(g) { break true } } else { false })]
+    let gone = [f.json() for f in old if !(for g in now { if f.same(g) { break true } } else { false })]
+    let told: Vec<std.json.Value> = []
+    for d in deeds {
+        let o = obj().put("item", text(d.item)).put("did", text(d.did))
+        if d.note != "" { o = (move o).put("note", text(d.note)) }
+        told.push((move o).done())
+    }
+    let data = obj().put("rev", text(scene.rev)).put("saved", flag(!dry)).put("changed", list(told)).put("new_faults", list(fresh)).put("fixed_faults", list(gone)).put("open_faults", tally(now)).done()
+    let worse = [f.json() for f in now if (for g in old { if f.same(g) && f.amount > g.amount + 4.0 { break true } } else { false })]
+    if worse.len() > 0 { data = with(data, "worse_faults", list(worse)) }
+    if elsewhere { data = with(data, "changed_elsewhere", flag(true)) }
+    let st = scene.stage
+    let box = clamp_box((area ?? Box { x0: 0.0, y0: 0.0, x1: st.size.x, y1: st.size.y }).grow(40.0), st.size)
+    let look = Look { box, zoom: zoom_for(box, 1).min(4.0), time: 0.0, grid: nice_grid(box.w()), show, walkers: [], pads: has(show, "sites"), towers: false, still: false }
+    let shot = picture(scene, look)
+    if !dry {
+        s.findings = now
+        s.checked = scene.rev.clone()
+        s.path = path.clone()
+        s.scene = .Some(scene)
+    } else { s.checked = "" }
+    Reply { data, picture: .Some(shot) }
+}
+
+priv fn undo(mut s: Session, path: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let h = remember(path, read_text(path)?)
+    let redo = truth(args, "redo")
+    if truth(args, "list") {
+        let back = [text(h.states[h.at - i].0) for i in 0..h.at]
+        let ahead = [text(h.states[i].0) for i in h.at + 1..h.states.len()]
+        return Reply { data: obj().put("can_undo", list(back)).put("can_redo", list(ahead)).done(), picture: .None }
+    }
+    let steps = read_num(args, "steps", "undo", 1.0)?.max(1.0).to_u64()
+    let room = if redo { h.states.len() - 1 - h.at } else { h.at }
+    if room == 0 { fail Fault { code: "no_history", says: if redo { "nothing to redo" } else { "nothing to undo" } } }
+    let n = std.num.min(steps, room)
+    let did: Vec<std.json.Value> = []
+    for _ in 0..n {
+        if redo { h.at += 1; did.push(text(h.states[h.at].0)) } else { did.push(text(h.states[h.at].0)); h.at -= 1 }
+    }
+    h.save(path)?
+    save(path, h.states[h.at].1)?
+    let scene = enter(mut s, path)?
+    let data = obj().put("rev", text(scene.rev)).put(if redo { "redone" } else { "undone" }, list(did)).put("open_faults", tally(s.findings)).done()
+    s.scene = .Some(scene)
+    Reply { data, picture: .None }
+}

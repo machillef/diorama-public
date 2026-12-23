@@ -1,0 +1,114 @@
+/// A stage with everything computed from it. Rebuilding keeps whatever did not change.
+namespace diorama
+
+pub struct Scene {
+    pub path: str, pub dir: str, pub rev: str
+    pub doc: std.json.Value, pub stage: Stage
+    pub art_key: str, pub art: Art, pub fine: Option<Art>, pub soft: Soft
+    pub ground_key: str, pub ground: Mask
+    pub layers_key: str, pub cuts: Vec<Cut>
+    pub flow_key: str, pub flow: Option<Flow>
+    pub cast_key: str, pub cast: Cast
+}
+
+pub fn read_image(path: str) -> image.Image needs { std.sys.Fs } fails { Fault } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path", hint: "Image paths are relative to the stage file." } }
+    try { image.decode(bytes, image.Caps.default())? } catch {
+        image.Error.PixelLimit { w, h } => fail Fault { code: "bad_image", says: "$path is too large: $w x $h" }
+        image.Error.Malformed | image.Error.Unsupported => fail Fault { code: "bad_image", says: "$path is not a PNG, WebP, JPEG, BMP or QOI picture" }
+    }
+}
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path" }
+        std.Malformed { .. } => fail Fault { code: "bad_text", says: "$path is not UTF-8 text" }
+    }
+}
+pub fn parse(body: str, path: str) -> std.json.Value fails { Fault } {
+    try { std.json.Value.parse(body)? } catch {
+        b => {
+            let place = b.location(body)
+            fail Fault { code: "bad_json", says: "$path is not valid JSON at line ${place.line}, column ${place.column}: expected ${b.expected}" }
+        }
+    }
+}
+pub fn revision(body: str) -> str {
+    let h = std.hash.blake3(body)
+    let out: str = ""
+    for i in 0..5 {
+        for half in [h[i] >> 4, h[i] & 15] { out.push("0123456789abcdef"[half.to_u64()..half.to_u64() + 1]) }
+    }
+    out
+}
+
+priv fn to_art(move img: image.Image, size: Pt) -> Art {
+    let sx = img.w.to_f64() / size.x
+    let sy = img.h.to_f64() / size.y
+    Art { img, sx, sy }
+}
+
+/// Load the stage file at `path`, reusing the parts of `old` whose sources are the same.
+pub fn load(path: str, move old: Option<Scene>) -> Scene needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let body = read_text(path)?
+    build(path, body, move old)?
+}
+
+/// The scene for the stage text `body`, whether or not it is saved at `path` yet.
+pub fn build(path: str, body: str, move old: Option<Scene>) -> Scene needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    let rev = revision(body)
+    if (if old is .Some(o) { o.path == path && o.rev == rev } else { false }) {
+        if move old is .Some(o) { return o }
+        fail Fault { code: "no_art", says: "no scene" }
+    }
+    let doc = parse(body, path)?
+    let stage = read_stage(doc)?
+    let dir = std.path.parent(path) ?? "."
+
+    let art_key = "$path|${stage.image}|${stage.detail}|${stage.size.x}|${stage.size.y}"
+    let ground_key = "$art_key|${at(doc, "ground").encode()}"
+    let layers_key = at(doc, "layers").encode()
+    let flow_key = "$art_key|${at(doc, "water").encode()}"
+    let cast_key = "$path|${stage.cast}|${stage.unit.x}|${stage.unit.y}"
+    let art: Option<Art> = .None
+    let fine: Option<Art> = .None
+    let soft: Option<Soft> = .None
+    let ground: Option<Mask> = .None
+    let flow: Option<Flow> = .None
+    let cuts: Option<Vec<Cut>> = .None
+    let cast: Option<Cast> = .None
+    if move old is .Some(o) {
+        if o.art_key == art_key {
+            art = .Some(o.art)
+            fine = o.fine
+            soft = .Some(o.soft)
+        }
+        if o.ground_key == ground_key { ground = .Some(o.ground) }
+        if o.flow_key == flow_key { flow = o.flow }
+        if o.layers_key == layers_key { cuts = .Some(o.cuts) }
+        if o.cast_key == cast_key { cast = .Some(o.cast) }
+    }
+    if art.is_none() {
+        let a = to_art(read_image(std.path.join(dir, stage.image))?, stage.size)
+        soft = .Some(soften(a, stage.size))
+        art = .Some(a)
+        if stage.detail != "" { fine = .Some(to_art(read_image(std.path.join(dir, stage.detail))?, stage.size)) }
+    }
+    let .Some(painting) = art else { fail Fault { code: "no_art", says: "no painting" } }
+    let .Some(calm) = soft else { fail Fault { code: "no_art", says: "no painting" } }
+    let floor = if ground is .Some(g) { g } else { grow(calm, stage.ground, stage.size, 200) }
+    let wet = stage.water.seeds.len() + stage.water.add.len() + stage.falls.len() > 0
+    if flow.is_none() && wet { flow = .Some(bake_flow(painting, calm, stage)) }
+    let sheets = if cuts is .Some(c) { c } else { [cut_layer(l, 2.0) for l in stage.layers] }
+    let crew = if cast is .Some(c) { c } else if stage.cast == "" { plain_cast(stage.unit) } else {
+        let file = std.path.join(dir, stage.cast)
+        let v = parse(read_text(file)?, file)?
+        read_cast(v, read_image(std.path.join(std.path.parent(file) ?? ".", read_str(v, "sheet", "cast")?))?)?
+    }
+    Scene {
+        path: path.clone(), dir, rev, doc, stage, art_key, art: painting, fine, soft: calm, ground_key, ground: floor
+        layers_key, cuts: sheets, flow_key, flow, cast_key, cast: crew
+    }
+}
+
+/// The best picture for drawing: the fine version when there is one.
+pub fn Scene.paint(s: Scene) -> view Art { if s.fine is .Some(a) { a } else { s.art } }

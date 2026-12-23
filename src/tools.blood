@@ -1,0 +1,265 @@
+/// The one description of every command. The CLI help, the MCP schemas and the argument checks all come from it.
+namespace diorama
+
+pub struct Arg { pub name: str, pub kind: str, pub says: str }
+pub struct Tool { pub name: str, pub says: str, pub args: Vec<Arg> }
+
+/// A command starts at the margin as `name: text`. Its arguments follow, indented: name, type, text.
+const TOOLS: str = "
+open: Open a stage file, or start a new one from a painting. Returns what the stage holds, its open faults and a picture. Start here.
+  stage text! Path of the stage file, such as stages/quarry.json. Later calls may leave it out in MCP.
+  image text Path of the painting. Give it to create a new stage. The stage file stores it relative to itself.
+  name text Name of a new stage.
+  size point Size of a new stage in stage units, such as [1920, 1080]. Every position uses these units, whatever the picture's pixels. Defaults to 1920 wide.
+  unit point Width and height of an ordinary unit's body in stage units. Defaults to [44, 62].
+look: See the stage as a picture. Shows the whole stage, or a close-up of a box or an item, with overlays, units and a grid. Look after every few edits.
+  stage text Path of the stage file.
+  box box The part to show, [x0, y0, x1, y1] in stage units.
+  item text Show the area around one item, such as 'layer portal' or 'path upper', and return its fields and points.
+  show words Overlays, several at once are fine: ground (green, where feet may stand), water (blue, paler where it hardly moves, white on falls), layers (tint and outline, white line = base), paths, sites, anchors, or all.
+  grid number Spacing of a labelled grid in stage units, 0 for none. Without it, close-ups with overlays get one that fits.
+  units flag Put units on every path. Those behind a layer are cut by it, as in the game.
+  towers flag Put towers on every site instead of empty pads.
+  unit text Only this unit of the cast.
+  walk object One unit along one path, one tile for each step: {'path': 'upper', 'from': 0, 'to': 300, 'unit': 'giant'}. Distances are units along the path; negative ones count from its end.
+  place objects Units standing at chosen spots: [{'path': 'upper', 's': 420, 'unit': 'giant'}, ...], with s in units along the path.
+  frames number How many tiles. With units it shows the same view at later moments, with walk it spreads the unit over the stretch.
+  time number Moment in seconds, for water and units. Defaults to 0.
+  every number Seconds between frames. Defaults to 0.5.
+  zoom number Picture pixels per stage unit. Defaults to what fits.
+  out text Save the picture here as .png or .jpg. The CLI defaults to look.png.
+edit: Change the stage: add, reshape, move or remove items. All changes land together or not at all. Returns what changed, new and fixed faults, and a close-up. Undo takes it back.
+  stage text Path of the stage file.
+  changes changes! A list of changes, done in order.
+  rev text Refuse if the stage is no longer at this revision. Without it, changes apply to the newest version, whoever wrote it.
+  dry flag Try it and report, but keep the file as it was.
+  out text Save the close-up here as .png or .jpg.
+check: Find faults by walking every path: feet off the road, bridge gaps, wrong order at a layer, units that pop in, pads on the road, mask fringes, still water. Errors must be fixed. Warnings need a look. Notes are information.
+  stage text Path of the stage file.
+  item text Only faults of this item, such as 'path upper'.
+probe: Ask what is at some positions: the colour, whether it is walkable or water, the layers there, whether feet there are hidden, and the nearest path.
+  stage text Path of the stage file.
+  at points! Positions, [[x, y], ...].
+undo: Take back the last edit, whoever made it, or bring it back with redo. Works across sessions.
+  stage text Path of the stage file.
+  steps number How many edits. Defaults to 1.
+  redo flag Bring undone edits back instead.
+  list flag Only list the edits that can be undone and redone.
+export: Write the stage for a game into a folder. It refuses while check finds errors, unless force is set.
+  stage text Path of the stage file.
+  to text! hollow-earth, or plain for any engine: one JSON file, a PNG for each layer, masks, and the moving water as one data picture with its shader.
+  out text! Folder to write. Files of the same name are replaced.
+  force flag Export in spite of errors.
+guide: How a stage works, the stage file, and the steps from a painting to a finished stage. Read it once before the first stage.
+"
+
+/// The fields of one change, in the same layout.
+const CHANGE: str = "
+change: One change.
+  do text! put: add an item, or change the given fields of an existing one. drop: remove it. move: shift it. set: change fields of the stage itself.
+  kind text path, layer, site, anchor, deck (extra walkable floor, such as a bridge), hole (no walking here), basin (water stays inside these), pool (extra water), rock (no water here), stream (a current), fall (a waterfall). Not for set.
+  id text The item's name. Ids are unique within a kind.
+  points points path, stream, fall: the line, in walking or flowing order. A fall runs from lip to foot.
+  through points path: stops along the painted road. Diorama finds the middle of the walkable ground between them, and passes near the stops, not through them. The first and last may lie outside the picture. Set the ground first.
+  exact flag path: with through, pass right through every stop.
+  width number path: lane width that must be on the ground. Defaults to 0.6 of the unit width. fall: width of the falling water.
+  enter text path: how units arrive. hidden (behind a layer, the default), fade (it appears over the first 45 units, for closed doors), edge (from outside the picture) or open.
+  leave text path: how units leave, with the same words.
+  outline points layer, deck, hole, basin, pool, rock: the edge, in order around it.
+  holes lists layer: outlines inside it that stay see-through.
+  snap number layer: pull the outline onto the painted edge, at most this many units. Good where the edge has contrast, poor on flames and smoke. 6 is good for a careful outline, 12 for a rough one.
+  order text layer: occluder (units pass behind it above its base line and in front below, the default), front (always over units, for tunnel mouths and roofs) or back (never over units).
+  base points layer: where the thing touches the ground, left to right. Defaults to its bottom edge. Follow the foot of slanted things. Past its ends the line runs on level.
+  soft number layer: fade the edge inwards over this many units, for flames, smoke and leaves.
+  depth number layer: distance for a later 3D or parallax use. Not needed.
+  at point site, anchor: position. For a site, the middle of the pad.
+  size point site: width and height of the pad.
+  stand point site: where its defenders meet units on the road.
+  by point move: how far, [dx, dy].
+  only point move: shift only points i to j of the line or outline, counted from 0, such as [3, 5]. put: replace just those points with the given ones. look with an item lists them.
+  name text set: the stage's name.
+  image text set: the painting, relative to the stage file.
+  detail text set: a sharper version of the same painting, used for drawing only.
+  cast text set: a cast file with a game's own unit sprites, relative to the stage file.
+  unit point set: an ordinary unit's body, width and height.
+  pad point set: the usual site size.
+  ground object set: {'seeds': [[x, y], ...], 'spread': 16}. Seeds lie on the road in its lit, shaded and edge colours. A bigger spread takes in more colours.
+  water object set: {'seeds': [[x, y], ...], 'spread': 26}. The same for water.
+  note text A remark kept with the item.
+"
+
+pub const GUIDE: str = "Diorama turns one painting into a stage that units can walk on.
+
+THE IDEA
+A stage is one JSON file next to a painting. Positions are stage units: x runs right, y runs down, whatever the picture's resolution.
+Units are drawn standing on a point, their feet. Everything about order comes from that point:
+- The ground says where feet may stand. It grows from seed positions over similar colours. Decks add floor, holes take it away.
+- A path is the line feet follow.
+- A layer is a piece of the painting that can cover units. An occluder has a base line where it touches the ground. Feet above that line on the screen are behind it, feet below it are in front.
+  Kind front is always over units. It fits a roof, or a tunnel mouth that units leave straight down the screen.
+  Where units walk out past a tunnel's pillar, use an occluder with the base along the pillar's foot. An arch often works best as two layers, one for each side.
+- A site is a build pad. A stream carries the brush marks of the water along. A fall runs in endless streaks made from its own paint, faster towards the foot.
+
+STEPS
+1. open with image, to start. Look at the whole picture with a grid, then close-ups of the road's ends, bridges and walls beside the road.
+2. set ground with 4 to 8 seeds: lit road, shaded road, road near the edges. Look with show ground.
+   Too little: add seeds, or raise spread by 2 to 4. Leaks onto grass or rock: lower spread, or put a hole there.
+   Seed only the lit road. A dark tunnel floor has the colours of rock, so give it a deck instead.
+3. put a deck over each bridge floor. Let it overlap the road at both ends.
+4. put a layer for everything a unit can pass behind: the near parapet of a bridge, posts, walls, trees, tunnel mouths. Draw 8 to 30 points close to the edge and give snap 6.
+   Trace only what covers units. Leave the dark inside of a tunnel out of its layer, so units can be seen walking out.
+5. put each path with `through` stops: the start inside the tunnel, behind its layer, or outside the picture, each junction or side to take, and the end. Paths that share a road should share the stops of that part.
+6. put sites beside the road, on flat ground. The pad must clear the lane.
+7. set water with seeds, and put a basin loosely around each body of water, so that it cannot leak onto snow, shade or sky.
+   Put streams along the current and a fall over each waterfall. Look with show water.
+   Water that shows on a deck, a post or a boat: a lower spread (11 to 14) with more seeds, or a rock over it.
+   A rock inside a fall stays still by itself, unless it is smaller than about 16 x 16 units. Outline those as a rock.
+   Foam at the foot of a fall is often too pale to grow from a seed. Put a pool over it, or it stands still.
+8. check. Fix errors, judge warnings by looking. Then look with units, and use walk at every tunnel, bridge and wall:
+   the feet touch the floor, the wall covers the legs, nothing jumps.
+9. export.
+
+GOOD TO KNOW
+- The changes of one edit go together. Send related ones at once and read the new faults in the answer.
+- look with item 'layer x' is the quickest way to judge a mask. With show layers the white line is the base.
+- A bridge needs two things: a deck for the floor, and an occluder for the near parapet with its base along the parapet's foot. The far parapet needs no layer, since units on the deck are in front of it.
+- A fire on a post covers units too, but its edge is not sharp: draw it as its own layer without snap and with soft 4 to 8, and the base at the post's foot.
+- check tests the largest unit of the cast as well. A giant bigger than its tunnel will always jump a little: judge it with walk.
+- A slanted wall needs a slanted base with 3 or more points.
+- If a thing should be behind units on one road and in front of them on another, its base line runs between the roads. If no line can do that, split it into two layers.
+
+THE STAGE FILE
+{ 'diorama': 1, 'name', 'image', 'detail', 'cast', 'size': [w, h], 'camera': {'pitch': 44}, 'unit': [w, h], 'pad': [w, h],
+  'ground': {'seeds', 'spread', 'add': [decks], 'cut': [holes]},
+  'layers': [{'id', 'kind': occluder|front|back, 'outline', 'holes', 'base', 'depth', 'soft'}],
+  'paths': [{'id', 'points', 'width', 'enter', 'leave'}], 'sites': [{'id', 'at', 'size', 'stand'}],
+  'water': {'seeds', 'spread', 'within': [basins], 'add': [pools], 'cut': [rocks], 'streams': [{'id', 'points'}], 'falls': [{'id', 'points', 'width'}]},
+  'anchors': [{'id', 'at'}], 'game': {anything a game's exporter wants} }
+In an edit a layer's kind is called order, since kind already says what the item is.
+You may also edit the file by hand. Every command reads it fresh.
+"
+
+/// The tables quote with ' to stay readable. One between two letters is an apostrophe.
+priv fn plain(words: str) -> str {
+    let out: str = ""
+    let parts = [p.clone() for p in words.split("'")]
+    for i in 0..parts.len() {
+        if i > 0 { out.push(if lettered(parts[i - 1], true) && lettered(parts[i], false) { "'" } else { "\"" }) }
+        out.push(parts[i])
+    }
+    out
+}
+priv fn lettered(part: str, last: bool) -> bool {
+    if part.len() == 0 { return false }
+    let c = part.byte(if last { part.len() - 1 } else { 0 }) | 32
+    c >= 97 && c <= 122
+}
+priv fn parse_tools(table: str) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    for raw in std.text.lines(table) {
+        let line = raw.clone()
+        if line == "" { continue }
+        if !line.starts_with("  ") {
+            let cut = line.find(":") ?? 0
+            let says = plain(line[cut + 2..])
+            out.push(Tool { name: line[0..cut].clone(), says, args: [] })
+            continue
+        }
+        let body = line[2..].clone()
+        let one = body.find(" ") ?? 0
+        let rest = body[one + 1..].clone()
+        let two = rest.find(" ") ?? 0
+        let last = out.len() - 1
+        let says = plain(rest[two + 1..])
+        out[last].args.push(Arg { name: body[0..one].clone(), kind: rest[0..two].clone(), says })
+    }
+    out
+}
+pub fn tools() -> Vec<Tool> { parse_tools(TOOLS) }
+pub fn change_fields() -> Vec<Arg> { let one = parse_tools(CHANGE); std.mem.take(mut one[0].args) }
+
+pub fn tool(name: str) -> Tool fails { Fault } {
+    for t in move tools() { if t.name == name { return t } }
+    fail Fault { code: "bad_command", says: "there is no command \"$name\"", hint: "Commands: ${std.text.join([t.name.clone() for t in tools()], ", ")}. Start with guide." }
+}
+pub fn needed(a: Arg) -> bool { a.kind.ends_with("!") }
+
+/// The JSON schema of a list of arguments.
+pub fn schema(args: [Arg]) -> std.json.Value {
+    let props = obj()
+    let must: Vec<std.json.Value> = []
+    for a in args {
+        if needed(a) { must.push(text(a.name)) }
+        props = (move props).put(a.name, shape(a.kind.replace("!", ""), a.says))
+    }
+    obj().put("type", text("object")).put("properties", (move props).done()).put("required", list(must)).put("additionalProperties", flag(false)).done()
+}
+priv fn shape(kind: str, says: str) -> std.json.Value {
+    let o = obj()
+    if kind == "text" { o = (move o).put("type", text("string")) }
+    else if kind == "number" { o = (move o).put("type", text("number")) }
+    else if kind == "flag" { o = (move o).put("type", text("boolean")) }
+    else if kind == "object" { o = (move o).put("type", text("object")) }
+    else if kind == "objects" { o = (move o).put("type", text("array")).put("items", obj().put("type", text("object")).done()) }
+    else if kind == "words" { o = (move o).put("type", text("array")).put("items", obj().put("type", text("string")).done()) }
+    else if kind == "point" { o = numbers(2) }
+    else if kind == "box" { o = numbers(4) }
+    else if kind == "points" { o = (move o).put("type", text("array")).put("items", numbers(2).done()) }
+    else if kind == "lists" { o = (move o).put("type", text("array")).put("items", obj().put("type", text("array")).put("items", numbers(2).done()).done()) }
+    else if kind == "changes" { o = (move o).put("type", text("array")).put("items", schema(change_fields())) }
+    if says != "" { o = (move o).put("description", text(says)) }
+    (move o).done()
+}
+priv fn numbers(n: u64) -> Obj {
+    obj().put("type", text("array")).put("items", obj().put("type", text("number")).done()).put("minItems", count(n)).put("maxItems", count(n))
+}
+
+/// Refuse arguments nobody reads or that have the wrong shape.
+pub fn fits(v: std.json.Value, args: [Arg], at: str) fails { Fault } {
+    let .Object { keys, .. } = v else { fail Fault { code: "bad_argument", says: "$at: expected an object" } }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let known = for a in args { if a.name == key { break true } } else { false }
+        if !known {
+            fail Fault { code: "bad_argument", says: "$at: unknown argument \"$key\"", hint: "Arguments: ${std.text.join([a.name.clone() for a in args], ", ")}" }
+        }
+    }
+    for a in args {
+        let x = v.get(a.name) ?? .Null
+        let kind = a.kind.replace("!", "")
+        if x.is_null() {
+            if needed(a) { fail Fault { code: "bad_argument", says: "$at: \"${a.name}\" is missing", hint: a.says.clone() } }
+            continue
+        }
+        let good = if kind == "text" { x.is_str() } else if kind == "number" { x.is_number() } else if kind == "flag" { x.is_bool() }
+            else if kind == "object" { x.is_object() } else if kind == "point" { x.is_array() && x.len() == 2 }
+            else if kind == "box" { x.is_array() && x.len() == 4 } else { x.is_array() }
+        if !good { fail Fault { code: "bad_argument", says: "$at: \"${a.name}\" must be ${meaning(kind)}, not ${x.encode()}", hint: a.says.clone() } }
+    }
+}
+priv fn meaning(kind: str) -> str {
+    if kind == "text" { "text" } else if kind == "number" { "a number" } else if kind == "flag" { "true or false" }
+    else if kind == "point" { "two numbers [x, y]" } else if kind == "box" { "four numbers [x0, y0, x1, y1]" }
+    else if kind == "points" { "a list of positions [[x, y], ...]" } else if kind == "words" { "a list of words" }
+    else if kind == "object" { "an object" } else { "a list" }
+}
+
+/// Help for one command, as the CLI prints it.
+pub fn help(t: Tool) -> str {
+    let out = "diorama ${t.name}${if t.args.len() > 0 { " STAGE [--argument value ...]" } else { "" }}\n\n${t.says}\n"
+    let args = t.args.clone()
+    let change = for a in args { if a.kind == "changes!" { break true } } else { false }
+    if args.len() > 0 { out.push("\nArguments, ! means required:\n"); out.push(rows(args)) }
+    if change { out.push("\nFields of one change:\n"); out.push(rows(change_fields())) }
+    out
+}
+priv fn rows(args: [Arg]) -> str {
+    let out: str = ""
+    for a in args {
+        let head = "  ${a.name} ${a.kind}"
+        out.push(head)
+        for _ in head.len()..20 { out.push(" ") }
+        out.push(" ${a.says}\n")
+    }
+    out
+}

@@ -1,0 +1,318 @@
+/// Pictures of a stage: the painting with moving water, units sorted against its layers, and overlays.
+namespace diorama
+
+pub struct Look {
+    pub box: Box, pub zoom: f64, pub time: f64
+    pub grid: f64, pub show: Vec<str>
+    pub walkers: Vec<Walker>, pub pads: bool, pub towers: bool, pub still: bool
+}
+
+priv const INKS: [u32; 6] = [0xff4fa3, 0x39d0ff, 0xffe14d, 0x8dff5a, 0xc58bff, 0xff8a3c]
+pub fn tint(i: u64) -> Rgb { rgb(INKS[i % 6]) }
+
+/// The painting alone, its water moved to `time`.
+pub fn backdrop(s: Scene, box: Box, zoom: f64, time: f64, still: bool) -> Canvas needs { std.tasks.Tasks } {
+    let c = Canvas.new(box, zoom)
+    let wide = c.img.w.to_u64()
+    let art = s.paint()
+    let flow = s.flow
+    std.tasks.par_for_chunks_mut<u8>(mut c.img.pixels.view_of_mut(), wide * 4) { (row: u64, mut line: [u8]) -> () =>
+        for x in 0..wide {
+            let p = pt(box.x0 + (x.to_f64() + 0.5) / zoom, box.y0 + (row.to_f64() + 0.5) / zoom)
+            let ink = art.mean(p.x, p.y, 1.0 / zoom)
+            if !still && flow is .Some(f) {
+                if f.slide(art, p, time) is .Some(moved) {
+                    let (wave, k) = moved
+                    ink = Rgb { r: ink.r + (wave.r - ink.r) * k, g: ink.g + (wave.g - ink.g) * k, b: ink.b + (wave.b - ink.b) * k }
+                }
+            }
+            line[x * 4] = ink.r.round().to_u8()
+            line[x * 4 + 1] = ink.g.round().to_u8()
+            line[x * 4 + 2] = ink.b.round().to_u8()
+        }
+    }
+    c
+}
+
+/// Layers that stand in front of feet at `foot`.
+pub fn fronts(s: Scene, foot: Pt) -> Vec<u64> {
+    [i for i in 0..s.cuts.len() if hides(s.stage.layers[i], foot)]
+}
+pub fn shown(s: Scene, front: [u64], p: Pt) -> f64 {
+    let k: f64 = 1.0
+    for i in front { k *= 1.0 - s.cuts[i].cover(p) }
+    k
+}
+
+/// One cell of the cast sheet, its foot row on `foot`, minus whatever stands in front.
+priv fn stamp(mut c: Canvas, s: Scene, row: u64, col: u64, foot: Pt, size: f64, base: f64, flip: bool, front: [u64], strength: f64) {
+    let sheet = s.cast.sheet
+    let cell = s.cast.cell
+    let x0 = foot.x - size / 2.0
+    let y0 = foot.y - size * base
+    let (a, b, d, e) = c.clip(bounds([c.px(pt(x0, y0)), c.px(pt(x0 + size, y0 + size))]))
+    let ratio = cell.to_f64() / (size * c.zoom)
+    let n = ratio.ceil().clamp(1.0, 6.0).to_u64()
+    let share = 1.0 / (n * n).to_f64()
+    let last = (cell - 1).to_f64()
+    let wide = sheet.w.to_u64()
+    for y in b..e {
+        for x in a..d {
+            let p = pt(c.box.x0 + (x.to_f64() + 0.5) / c.zoom, c.box.y0 + (y.to_f64() + 0.5) / c.zoom)
+            let sum = rgb(0)
+            let alpha: f64 = 0.0
+            for j in 0..n {
+                for i in 0..n {
+                    let u = (x.to_f64() + (i.to_f64() + 0.5) / n.to_f64()) / c.zoom + c.box.x0 - x0
+                    let v = (y.to_f64() + (j.to_f64() + 0.5) / n.to_f64()) / c.zoom + c.box.y0 - y0
+                    let tx = u / size * cell.to_f64() - 0.5
+                    let ty = v / size * cell.to_f64() - 0.5
+                    if tx < 0.0 || ty < 0.0 || tx > last || ty > last { continue }
+                    if flip { tx = last - tx }
+                    let ix = tx.to_u64()
+                    let iy = ty.to_u64()
+                    let fx = tx - ix.to_f64()
+                    let fy = ty - iy.to_f64()
+                    for corner in 0..4 {
+                        let ox = corner % 2
+                        let oy = corner / 2
+                        let k = (if ox == 1 { fx } else { 1.0 - fx }) * (if oy == 1 { fy } else { 1.0 - fy })
+                        if k <= 0.0 { continue }
+                        let o = ((row * cell + iy + oy) * wide + col * cell + ix + ox) * 4
+                        let cover = sheet.pixels[o + 3].to_f64() / 255.0 * k * share
+                        sum = Rgb { r: sum.r + sheet.pixels[o].to_f64() * cover, g: sum.g + sheet.pixels[o + 1].to_f64() * cover, b: sum.b + sheet.pixels[o + 2].to_f64() * cover }
+                        alpha += cover
+                    }
+                }
+            }
+            if alpha <= 0.002 { continue }
+            c.dot(x, y, Rgb { r: sum.r / alpha, g: sum.g / alpha, b: sum.b / alpha }, alpha * shown(s, front, p) * strength)
+        }
+    }
+}
+
+priv fn shade(mut c: Canvas, s: Scene, at: Pt, rx: f64, ry: f64, k: f64, front: [u64]) {
+    let b = Box { x0: at.x - rx, y0: at.y - ry, x1: at.x + rx, y1: at.y + ry }
+    let (x0, y0, x1, y1) = c.clip(bounds([c.px(pt(b.x0, b.y0)), c.px(pt(b.x1, b.y1))]))
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = pt(c.box.x0 + (x.to_f64() + 0.5) / c.zoom, c.box.y0 + (y.to_f64() + 0.5) / c.zoom)
+            let d = std.f64.hypot((p.x - at.x) / rx, (p.y - at.y) / ry)
+            if d < 1.0 { c.dot(x, y, rgb(0x101d30), (1.0 - d * d) * k * shown(s, front, p)) }
+        }
+    }
+}
+
+/// The pose a unit shows at distance `s`, and whether it faces left.
+priv fn pose(w: Walker, s: Scene) -> (u64, bool) {
+    let line = s.stage.paths[w.path].points
+    let a = along(line, w.s - 36.0)
+    let b = along(line, w.s + 36.0)
+    let phase = ((w.s / s.cast.units[w.unit].stride).fract() * 8.0).max(0.0).to_u64() % 8
+    let steep = (b.y - a.y).abs() > (b.x - a.x).abs()
+    (phase + if !steep { 0u64 } else if b.y < a.y { 8u64 } else { 16u64 }, !steep && b.x < a.x)
+}
+
+/// How solid a unit is: a path that enters or leaves with a fade shows it over the last 45 units.
+priv fn presence(w: Walker, st: Stage) -> f64 {
+    let path = st.paths[w.path]
+    let k: f64 = 1.0
+    if path.enter == "fade" { k = k.min(w.s / 45.0) }
+    if path.leave == "fade" { k = k.min((length(path.points) - w.s) / 45.0) }
+    k.clamp(0.0, 1.0)
+}
+
+/// A steady column on every path at `time`.
+pub fn crowd(s: Scene, time: f64, only: Option<u64>) -> Vec<Walker> {
+    let out: Vec<Walker> = []
+    for p in 0..s.stage.paths.len() {
+        let total = length(s.stage.paths[p].points)
+        let n = (total / 170.0).ceil().max(1.0).to_u64()
+        for k in 0..n {
+            let unit = only ?? (k + p) % s.cast.units.len()
+            out.push(Walker { path: p, s: (k.to_f64() * total / n.to_f64() + 20.0 + time * s.cast.units[unit].speed).rem_euclid(total), unit, side: 0.0 })
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Actor { y: f64, walker: bool, index: u64 }
+
+/// The whole picture for one moment.
+pub fn picture(s: Scene, look: Look) -> Canvas needs { std.tasks.Tasks } {
+    let c = backdrop(s, look.box, look.zoom, look.time, look.still)
+    let st = s.stage
+    if has(look.show, "ground") || has(look.show, "water") || has(look.show, "layers") { areas(mut c, s, look.show) }
+    if look.pads {
+        for site in st.sites {
+            if s.cast.pad is .Some(pad) && !look.towers {
+                stamp(mut c, s, pad.row, pad.col, site.at, pad.size, pad.foot, false, [], 1.0)
+            }
+        }
+    }
+    let actors: Vec<Actor> = [Actor { y: look.walkers[i].foot(st).y, walker: true, index: i } for i in 0..look.walkers.len()]
+    if look.towers { for i in 0..st.sites.len() { actors.push(Actor { y: st.sites[i].at.y, walker: false, index: i }) } }
+    actors.sort_by { (a: Actor, b: Actor) -> Ordering => if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal } }
+    for w in look.walkers {
+        let u = s.cast.units[w.unit]
+        let foot = w.foot(st)
+        shade(mut c, s, foot, u.size * u.shadow.x / 2.0, u.size * u.shadow.y / 2.0, (if u.hover > 0.0 { 0.7 } else { 0.9 }) * presence(w, st), fronts(s, foot))
+    }
+    for a in actors {
+        if a.walker {
+            let w = look.walkers[a.index]
+            let u = s.cast.units[w.unit]
+            let foot = w.foot(st)
+            let (col, flip) = pose(w, s)
+            stamp(mut c, s, u.row, col, pt(foot.x, foot.y - u.hover), u.size, s.cast.foot, flip, fronts(s, foot), presence(w, st))
+        } else if s.cast.towers.len() > 0 {
+            let t = s.cast.towers[a.index % s.cast.towers.len()]
+            let at = st.sites[a.index].at
+            stamp(mut c, s, t.row, t.col, at, t.size, t.foot, false, fronts(s, at), 1.0)
+        }
+    }
+    lines(mut c, s, look)
+    if look.grid > 0.0 { rulers(mut c, look.grid) }
+    c
+}
+
+pub fn has(words: [str], word: str) -> bool { for w in words { if w == word { return true } } else { false } }
+
+/// Flat colour washes for areas.
+priv fn areas(mut c: Canvas, s: Scene, show: [str]) {
+    let ground = has(show, "ground")
+    let water = has(show, "water")
+    let layers = has(show, "layers")
+    for y in 0..c.img.h.to_u64() {
+        for x in 0..c.img.w.to_u64() {
+            let p = pt(c.box.x0 + (x.to_f64() + 0.5) / c.zoom, c.box.y0 + (y.to_f64() + 0.5) / c.zoom)
+            if ground { let k = s.ground.soft(p); if k > 0.0 && shown(s, fronts(s, p), p) > 0.5 { c.dot(x, y, rgb(0x2fe06a), 0.34 * k) } }
+            if water && s.flow is .Some(f) {
+                let falling = f.lane(f.veil, p)
+                let k = (f.lane(f.travel, p) / 52.0).max(falling)
+                if k > 0.0 { c.dot(x, y, rgb(if falling > 0.5 { 0xffffff } else { 0x2050ff }), 0.25 + 0.5 * k.min(1.0)) }
+            }
+            if layers { for i in 0..s.cuts.len() { let k = s.cuts[i].cover(p); if k > 0.0 { c.dot(x, y, tint(i), 0.38 * k) } } }
+        }
+    }
+}
+
+priv fn tag(mut c: Canvas, at: Pt, words: str, ink: Rgb) {
+    if at.x < c.box.x0 || at.y < c.box.y0 || at.x > c.box.x1 || at.y > c.box.y1 { return }
+    let p = c.px(at)
+    let wide = words.len().to_f64() * 8.0 + 4.0
+    let x = (p.x + 5.0).clamp(1.0, (c.img.w.to_f64() - wide).max(1.0))
+    let y = (p.y - 18.0).max(1.0)
+    // Step down past labels that are already there.
+    for _ in 0..12 {
+        let spot = Box { x0: x - 2.0, y0: y, x1: x + wide, y1: y + 16.0 }
+        if !(for t in c.tags { if t.meets(spot) { break true } } else { false }) { break }
+        y += 17.0
+    }
+    c.tags.push(Box { x0: x - 2.0, y0: y, x1: x + wide, y1: y + 16.0 })
+    c.text(x, y, words, 1.0, ink)
+}
+
+priv fn lines(mut c: Canvas, s: Scene, look: Look) {
+    let st = s.stage
+    let close = look.zoom >= 1.4
+    if has(look.show, "layers") {
+        for i in 0..st.layers.len() {
+            let l = st.layers[i]
+            c.line(l.outline, true, 1.5, tint(i), 1.0)
+            for hole in l.holes { c.line(hole, true, 1.5, tint(i), 1.0) }
+            if l.kind is .Occluder { c.line(l.base, false, 4.0, rgb(0x101010), 0.8); c.line(l.base, false, 2.0, rgb(0xffffff), 1.0) }
+            let b = bounds(l.outline)
+            if !b.meets(c.box) { continue }
+            tag(mut c, pt(b.x0.max(c.box.x0), b.y0.max(c.box.y0 + 20.0 / c.zoom)), l.id, tint(i))
+        }
+    }
+    if has(look.show, "water") {
+        for one in st.water.within { c.line(one.outline, true, 1.5, rgb(0x80c0ff), 0.9) }
+        for one in st.streams { arrow(mut c, one.points, rgb(0xffffff)); tag(mut c, one.points[0], one.id, rgb(0xffffff)) }
+        for one in st.falls { arrow(mut c, one.points, rgb(0xffe14d)); tag(mut c, one.points[0], one.id, rgb(0xffe14d)) }
+    }
+    if has(look.show, "paths") {
+        for i in 0..st.paths.len() {
+            let path = st.paths[i]
+            c.line(path.points, false, 4.0, rgb(0x101010), 0.6)
+            arrow(mut c, path.points, tint(i))
+            for n in 0..path.points.len() {
+                c.oval(path.points[n], 3.5 / c.zoom, 3.5 / c.zoom, tint(i), 1.0, false)
+                if close { tag(mut c, path.points[n], "$n", tint(i)) }
+            }
+            tag(mut c, path.points[0], path.id, tint(i))
+        }
+    }
+    if has(look.show, "sites") {
+        for site in st.sites {
+            let ring: Vec<Pt> = []
+            for k in 0..32 {
+                let (u, v) = (k.to_f64() * 0.19634954).sin_cos()
+                ring.push(pt(site.at.x + v * site.size.x / 2.0, site.at.y + u * site.size.y / 2.0))
+            }
+            c.line(ring, true, 2.0, rgb(0xffffff), 1.0)
+            tag(mut c, site.at, site.id, rgb(0xffffff))
+            if site.stand is .Some(p) { c.stroke(site.at, p, 1.5, rgb(0x9dffb0), 0.9); c.oval(p, 4.0 / c.zoom, 4.0 / c.zoom, rgb(0x9dffb0), 1.0, false); tag(mut c, p, "stand ${site.id}", rgb(0x9dffb0)) }
+        }
+    }
+    if has(look.show, "anchors") {
+        for a in st.anchors { c.oval(a.at, 5.0 / c.zoom, 5.0 / c.zoom, rgb(0xffd000), 1.0, false); tag(mut c, a.at, a.id, rgb(0xffd000)) }
+    }
+}
+
+priv fn arrow(mut c: Canvas, line: [Pt], ink: Rgb) {
+    c.line(line, false, 2.0, ink, 1.0)
+    let total = length(line)
+    let s = (total / 2.0).min(60.0)
+    while s < total {
+        let p = along(line, s)
+        let q = along(line, s - 9.0 / c.zoom)
+        let u = pt(p.y - q.y, q.x - p.x)
+        c.stroke(pt(q.x + u.x * 0.6, q.y + u.y * 0.6), p, 2.0, ink, 1.0)
+        c.stroke(pt(q.x - u.x * 0.6, q.y - u.y * 0.6), p, 2.0, ink, 1.0)
+        s += 120.0
+    }
+}
+
+/// A round step that gives about ten lines across.
+pub fn nice_grid(span: f64) -> f64 {
+    for step in [5.0f64, 10.0, 20.0, 50.0, 100.0, 200.0] { if span / step <= 12.0 { return step } }
+    500.0
+}
+
+/// Grid lines with their stage positions along the top and left edges.
+priv fn rulers(mut c: Canvas, step: f64) {
+    let x = (c.box.x0 / step).ceil() * step
+    while x <= c.box.x1 {
+        c.stroke(pt(x, c.box.y0), pt(x, c.box.y1), 1.0, rgb(0xffffff), 0.4)
+        // Labels must not run into each other or the row labels in the corner.
+        if step * c.zoom > 36.0 || (x / step).round().to_u64() % 2 == 0 { c.text((x - c.box.x0) * c.zoom + 2.0, 1.0, "${x.to_i64()}", 1.0, rgb(0xffffff)) }
+        x += step
+    }
+    let y = (c.box.y0 / step).ceil() * step
+    while y <= c.box.y1 {
+        c.stroke(pt(c.box.x0, y), pt(c.box.x1, y), 1.0, rgb(0xffffff), 0.4)
+        c.text(1.0, (y - c.box.y0) * c.zoom + 1.0, "${y.to_i64()}", 1.0, rgb(0xffe9a0))
+        y += step
+    }
+}
+
+/// Pictures side by side in rows of `across`, with a thin gap.
+pub fn sheet(tiles: [Canvas], across: u64) -> Canvas {
+    let w = tiles[0].img.w.to_u64() + 4
+    let h = tiles[0].img.h.to_u64() + 4
+    let cols = std.num.min(across, tiles.len())
+    let rows = (tiles.len() + cols - 1) / cols
+    let out = Canvas.new(Box { x0: 0.0, y0: 0.0, x1: (w * cols).to_f64(), y1: (h * rows).to_f64() }, 1.0)
+    for i in 0..tiles.len() {
+        let t = tiles[i].img
+        for y in 0..t.h.to_u64() {
+            let from = y * t.w.to_u64() * 4
+            let to = ((i / cols * h + y) * w * cols + i % cols * w) * 4
+            for k in 0..t.w.to_u64() * 4 { out.img.pixels[to + k] = t.pixels[from + k] }
+        }
+    }
+    out
+}

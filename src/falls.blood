@@ -1,0 +1,175 @@
+/// Falling water: the painted brush marks of each fall, combed into an endless band that runs down it.
+namespace diorama
+
+/// Units per second at the lip and at the foot, and streak rows per second everywhere.
+pub const SLOW: f64 = 50.0
+pub const FAST: f64 = 170.0
+pub const PACE: f64 = 110.0
+pub const COLS: u64 = 96
+pub const ROWS: u64 = 256
+
+/// `ink` ranks the marks from the darkest, 0, to the brightest, 1, and joins up at the end. `tones` are the fall's
+/// painted colours in the same order, as light, so that the moving water keeps the painted share of each.
+/// `mean` is their average.
+pub struct Streaks { pub ink: Vec<f32>, pub tones: Vec<Rgb>, pub mean: Rgb }
+
+/// How far `p` lies to the side of a fall's line and along it. Beyond the ends the line runs on.
+pub fn beside_fall(f: Fall, p: Pt) -> (f64, f64) {
+    let line = f.points
+    let i = 1u64
+    let best = 1.0e9
+    for k in 1..line.len() { let d = nearest([line[k - 1], line[k]], p).d; if d < best { best = d; i = k } }
+    let a = line[i - 1]
+    let b = line[i]
+    let span = a.dist(b).max(0.001)
+    let u = pt((b.x - a.x) / span, (b.y - a.y) / span)
+    let s = (p.x - a.x) * u.x + (p.y - a.y) * u.y
+    let along_part = s.clamp(if i == 1 { -1.0e9 } else { 0.0 }, if i + 1 == line.len() { 1.0e9 } else { span })
+    (-(p.x - a.x) * u.y + (p.y - a.y) * u.x, length(line[0..i].to_vec()) + along_part)
+}
+
+/// Add the falling water to the wet cells. Foam is too pale to grow from a seed, and rocks may split a fall, so each
+/// cell in question goes with whichever it looks more like: the water nearby or the banks nearby.
+pub fn claim(mut wet: Mask, s: Soft, f: Fall, st: Stage) {
+    let near = bounds(f.points).grow(f.width / 2.0 + 16.0)
+    let ask: Vec<u64> = []
+    let water: Vec<Rgb> = []
+    let bank: Vec<Rgb> = []
+    let tall = length(f.points)
+    for y in (near.y0 / 2.0).max(0.0).to_u64()..std.num.min((near.y1 / 2.0).max(0.0).to_u64(), wet.h) {
+        for x in (near.x0 / 2.0).max(0.0).to_u64()..std.num.min((near.x1 / 2.0).max(0.0).to_u64(), wet.w) {
+            let i = y * wet.w + x
+            let p = pt(x.to_f64() * 2.0 + 1.0, y.to_f64() * 2.0 + 1.0)
+            let (off, far) = beside_fall(f, p)
+            let own = off.abs() <= f.width / 2.0 && far >= 0.0 && far <= tall
+            if own && wet.px[i] < 128 { ask.push(i) }
+            if (x + y) % 3 != 0 { continue }
+            if own && wet.px[i] > 127 { water.push(s.cell(i)) }
+            let other = for one in st.falls { let (o, l) = beside_fall(one, p); if o.abs() < one.width / 2.0 + 4.0 && l > -6.0 && l < length(one.points) + 14.0 { break true } } else { false }
+            if !other && wet.px[i] < 128 { bank.push(s.cell(i)) }
+        }
+    }
+    let all = f.width * tall / 4.0
+    // With almost nothing to compare with, the drawn fall counts whole.
+    let mean = 0.0f64
+    for c in water { mean += c.r / water.len().to_f64() }
+    let sure = water.len().to_f64() * 3.0 < all * 0.15 || bank.len() == 0
+    for i in ask {
+        let c = s.cell(i)
+        let to_water: f64 = 1.0e9
+        for one in water { to_water = to_water.min(c.gap(one)) }
+        let to_bank: f64 = 1.0e9
+        for one in bank { to_bank = to_bank.min(c.gap(one)) }
+        // Whatever is paler than the water and has no warm colour is its foam, even beside snow.
+        if sure || to_water <= to_bank || (c.r > mean + 15.0 && c.g < 6.0 && c.b < 12.0) { wet.px[i] = 255 }
+    }
+}
+
+/// Comb the marks of one fall into an endless band: its height again and again, each time mirrored and moved a
+/// little to the side, with long blends between, so that no repeat catches the eye.
+pub fn comb(a: Art, wet: Mask, f: Fall, seed: u64) -> Streaks {
+    let tall = length(f.points)
+    let rows = (tall * 0.85).clamp(12.0, 200.0).to_u64()
+    let n = rows * COLS
+    let light: Vec<f32> = Vec.filled(n, 0.0f32)
+    let own: Vec<f32> = Vec.filled(n, 0.0f32)
+    let mean: Vec<f32> = Vec.filled(n * 2, 0.0f32)
+    let inks: Vec<(f64, Rgb)> = []
+    for y in 0..rows {
+        let s = tall * 0.1 + (y.to_f64() + 0.5) * tall * 0.85 / rows.to_f64()
+        let p = along(f.points, s)
+        let q = along(f.points, (s + 1.0).min(tall))
+        let o = along(f.points, (s - 1.0).max(0.0))
+        let span = o.dist(q).max(0.001)
+        for x in 0..COLS {
+            let off = ((x.to_f64() + 0.5) / COLS.to_f64() - 0.5) * f.width
+            let at = pt(p.x - (q.y - o.y) / span * off, p.y + (q.x - o.x) / span * off)
+            let c = a.sample(at.x, at.y)
+            let lit = Rgb { r: linear(c.r), g: linear(c.g), b: linear(c.b) }
+            let v = 0.3 * lit.r + 0.5 * lit.g + 0.2 * lit.b
+            let i = y * COLS + x
+            own[i] = (wet.soft(at)).max(0.001).to_f32()
+            light[i] = v.to_f32()
+            mean[i * 2] = v.to_f32() * own[i]
+            mean[i * 2 + 1] = own[i]
+            if own[i] > 0.9f32 { inks.push((v, lit)) }
+        }
+    }
+    blur(mut mean, COLS, rows, 2, 12.0)
+    let spread: Vec<f32> = Vec.filled(n * 2, 0.0f32)
+    for i in 0..n {
+        light[i] -= mean[i * 2] / mean[i * 2 + 1]
+        spread[i * 2] = light[i] * light[i] * own[i]
+        spread[i * 2 + 1] = own[i]
+    }
+    blur(mut spread, COLS, rows, 2, 16.0)
+    for i in 0..n { light[i] = (light[i] / ((spread[i * 2] / spread[i * 2 + 1]).sqrt() + 0.02f32) * own[i]).clamp(-0.8f32, 2.6f32) }
+    let count = (ROWS.to_f64() / (rows.to_f64() * 0.6)).round().max(2.0).to_u64()
+    let ink: Vec<f32> = Vec.filled(ROWS * COLS, 0.0f32)
+    let sum: Vec<f32> = Vec.filled(ROWS, 0.0f32)
+    let step = ROWS / count
+    let blend = if rows > step { rows - step } else { 1u64 }
+    for k in 0..count {
+        let moved = (((k * 7919 + seed * 104729 + 13) * 31) % 37).to_i64() - 18
+        for y in 0..rows {
+            let to = (k * ROWS / count + y) % ROWS
+            let edge = std.num.min(y, rows - 1 - y).to_f64() + 0.5
+            let w = (0.5 - 0.5 * (3.14159265 * (edge / blend.to_f64()).min(1.0)).cos()).to_f32()
+            sum[to] += w * w
+            for x in 0..COLS {
+                // Folding at the sides keeps the band free of seams.
+                let from = (if k % 2 == 0 { x } else { COLS - 1 - x }).to_i64() + moved
+                let wide = COLS.to_i64()
+                if from < 0 { from = -1 - from }
+                if from >= wide { from = 2 * wide - 1 - from }
+                ink[to * COLS + x] += light[y * COLS + from.to_u64()] * w
+            }
+        }
+    }
+    let marks: Vec<(f32, u64)> = []
+    for y in 0..ROWS {
+        for x in 0..COLS {
+            // Falling marks are long, so smooth along the fall only.
+            let v = 0.0f32
+            for d in 0..3 { let r = (y + ROWS + d - 1) % ROWS; v += ink[r * COLS + x] / sum[r].max(0.01f32).sqrt() / 3.0f32 }
+            marks.push((v, y * COLS + x))
+        }
+    }
+    marks.sort_by { (p: (f32, u64), q: (f32, u64)) -> Ordering => if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { .Equal } }
+    for i in 0..marks.len() { ink[marks[i].1] = (i.to_f64() / (marks.len() - 1).to_f64()).to_f32() }
+    inks.sort_by { (p: (f64, Rgb), q: (f64, Rgb)) -> Ordering => if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { .Equal } }
+    let tones: Vec<Rgb> = []
+    let mean_tone = rgb(0)
+    for k in 0..COLS {
+        // The darkest are often a shaded edge, not water.
+        let mid = (0.18 + 0.79 * k.to_f64() / (COLS - 1).to_f64()) * inks.len().to_f64()
+        let from = (mid - 0.02 * inks.len().to_f64()).max(0.0).to_u64()
+        let to = std.num.min((mid + 0.02 * inks.len().to_f64()).to_u64() + 1, inks.len())
+        let c = rgb(0)
+        for i in from..to { c = c.plus(inks[i].1, 1.0 / (to - from).to_f64()) }
+        mean_tone = mean_tone.plus(c, 1.0 / COLS.to_f64())
+        tones.push(c)
+    }
+    Streaks { ink, tones, mean: mean_tone }
+}
+
+/// The colour of a rank from 0 to 1.
+@inline
+pub fn Streaks.tone(s: Streaks, rank: f64) -> Rgb {
+    let x = rank.clamp(0.0, 1.0) * (COLS - 1).to_f64()
+    let i = std.num.min(x.to_u64(), COLS - 2)
+    rgb(0).plus(s.tones[i], 1.0 - (x - i.to_f64())).plus(s.tones[i + 1], x - i.to_f64())
+}
+
+/// The mark at a place across the fall, from 0 to 1, and a row that may be any number.
+@inline
+pub fn Streaks.at(s: Streaks, across: f64, row: f64) -> f64 {
+    let x = (across * COLS.to_f64() - 0.5).clamp(0.0, (COLS - 1).to_f64())
+    let y = row.rem_euclid(ROWS.to_f64())
+    let i = x.to_u64()
+    let r = if i + 1 < COLS { 1u64 } else { 0u64 }
+    let top = (y.to_u64() % ROWS) * COLS + i
+    let low = ((y.to_u64() + 1) % ROWS) * COLS + i
+    (s.ink[top].to_f64() * (1.0 - x.fract()) + s.ink[top + r].to_f64() * x.fract()) * (1.0 - y.fract())
+        + (s.ink[low].to_f64() * (1.0 - x.fract()) + s.ink[low + r].to_f64() * x.fract()) * y.fract()
+}

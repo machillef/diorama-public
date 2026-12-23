@@ -1,0 +1,5 @@
+Package {
+    name: "diorama"
+    entry: "diorama.main"
+    deps: [Dep { name: "image", source: .Blood }]
+}

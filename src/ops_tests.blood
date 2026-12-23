@@ -1,0 +1,254 @@
+/// The commands on a small painted scene: grass, a road from left to right, a river with a bridge, and a wall.
+namespace diorama
+
+priv fn scene_png() -> Vec<u8> {
+    let img = image.Image { w: 400, h: 200, pixels: Vec.filled(400 * 200 * 4, 255u8) }
+    for y in 0..200 {
+        for x in 0..400 {
+            let ink: u32 = if x >= 180 && x < 230 && !(y >= 80 && y < 130) { 0x2080c0 } else if x >= 180 && x < 230 { 0x909098 }
+                else if x >= 300 && x < 340 && y >= 60 && y < 104 { 0x603020 } else if y >= 85 && y < 125 { 0xe0c080 } else { 0x50a030 }
+            let c = rgb(ink)
+            let o = (y * 400 + x) * 4
+            img.pixels[o] = c.r.to_u8()
+            img.pixels[o + 1] = c.g.to_u8()
+            img.pixels[o + 2] = c.b.to_u8()
+        }
+    }
+    (try image.png_encode(img)).ok() ?? []
+}
+
+priv fn js(body: str) -> std.json.Value { (try std.json.Value.parse(body)).ok() ?? .Null }
+priv fn edit_with(mut s: Session, changes: str) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    run(mut s, "edit", js("{\"changes\":[$changes]}"))?.data
+}
+priv fn has_code(v: std.json.Value, code: str) -> bool { for f in items(v) { if word(f, "code") == code { break true } } else { false } }
+
+const GOOD: str = "{\"do\":\"set\",\"ground\":{\"seeds\":[[40,105],[260,115]]},\"water\":{\"seeds\":[[200,30],[200,170]]}},
+  {\"do\":\"put\",\"kind\":\"deck\",\"id\":\"bridge\",\"outline\":[[170,85],[240,85],[240,125],[170,125]]},
+  {\"do\":\"put\",\"kind\":\"stream\",\"id\":\"river\",\"points\":[[205,0],[205,80]]},
+  {\"do\":\"put\",\"kind\":\"stream\",\"id\":\"below\",\"points\":[[205,130],[205,200]]},
+  {\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"width\":12,\"enter\":\"edge\",\"leave\":\"edge\",\"points\":[[-20,114],[420,114]]},
+  {\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"outline\":[[300,60],[340,60],[340,104],[300,104]]},
+  {\"do\":\"put\",\"kind\":\"site\",\"id\":\"1\",\"at\":[80,40],\"size\":[40,20]}"
+
+priv fn ready() -> Session needs { std.sys.Fs, std.tasks.Tasks } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.Fs.write("/w/a.png", scene_png())?
+    let s = Session.new()
+    let _ = run(mut s, "open", js("{\"stage\":\"/w/s.json\",\"image\":\"/w/a.png\",\"size\":[400,200],\"unit\":[16,24]}"))?
+    let _ = edit_with(mut s, GOOD)?
+    s
+}
+
+test "check passes a sound stage and finds each planted fault" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        for f in s.findings { dbg(f.json().encode()) }
+        assert s.findings.len() == 0
+        let plant: [(str, str); 13] = [
+            ("bridge_gap", "{\"do\":\"drop\",\"kind\":\"deck\",\"id\":\"bridge\"}"),
+            ("feet_off_ground", "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"points\":[[-20,112],[360,112],[420,160]]}"),
+            ("near_edge", "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"points\":[[-20,122],[420,122]]}"),
+            ("over_layer", "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"points\":[[-20,100],[420,100]]},{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"base\":[[300,90],[340,90]]}"),
+            ("wrong_order", "{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"outline\":[[300,60],[340,60],[340,120],[300,120]],\"base\":[[300,120],[318,120],[319,100],[340,100]]}"),
+            ("pop_appear", "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"enter\":\"hidden\",\"points\":[[40,112],[420,112]]}"),
+            ("pop_vanish", "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"points\":[[-20,112],[380,112]]}"),
+            ("site_on_road", "{\"do\":\"put\",\"kind\":\"site\",\"id\":\"1\",\"at\":[80,95]}"),
+            ("site_in_water", "{\"do\":\"put\",\"kind\":\"site\",\"id\":\"1\",\"at\":[190,40]}"),
+            ("site_overlap", "{\"do\":\"put\",\"kind\":\"site\",\"id\":\"2\",\"at\":[90,45],\"size\":[40,20]}"),
+            ("mask_fringe", "{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"outline\":[[296,56],[344,56],[344,104],[296,104]],\"order\":\"front\"}"),
+            ("doubles_back", "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"points\":[[-20,114],[280,114],[60,112],[420,114]]}"),
+            ("no_current", "{\"do\":\"drop\",\"kind\":\"stream\",\"id\":\"river\"},{\"do\":\"drop\",\"kind\":\"stream\",\"id\":\"below\"}"),
+        ]
+        for (code, change) in plant {
+            let out = edit_with(mut s, change)?
+            if !has_code(at(out, "new_faults"), code) { dbg(code.clone()); dbg(out.encode()) }
+            assert has_code(at(out, "new_faults"), code)
+            let _ = run(mut s, "undo", js("{}"))?
+            assert s.findings.len() == 0
+        }
+    }
+}
+
+test "edits land together or not at all, and undo survives a new session" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let before = std.sys.Fs.read_text("/w/s.json")?
+        let bad = "{\"do\":\"drop\",\"kind\":\"site\",\"id\":\"1\"},{\"do\":\"drop\",\"kind\":\"site\",\"id\":\"nope\"}"
+        let code = try { edit_with(mut s, bad)?; "" } catch { Fault { code, .. } => code }
+        assert code == "no_item"
+        assert std.sys.Fs.read_text("/w/s.json")? == before
+        let _ = edit_with(mut s, "{\"do\":\"move\",\"kind\":\"site\",\"id\":\"1\",\"by\":[5,-3]}")?
+        assert std.sys.Fs.read_text("/w/s.json")? != before
+        let other = Session.new()
+        let _ = run(mut other, "undo", js("{\"stage\":\"/w/s.json\"}"))?
+        assert std.sys.Fs.read_text("/w/s.json")? == before
+        // The first session notices, and keeps what others wrote.
+        let _ = run(mut other, "edit", js("{\"stage\":\"/w/s.json\",\"changes\":[{\"do\":\"put\",\"kind\":\"anchor\",\"id\":\"x\",\"at\":[9,9]}]}"))?
+        let out = edit_with(mut s, "{\"do\":\"put\",\"kind\":\"anchor\",\"id\":\"y\",\"at\":[8,8]}")?
+        assert at(out, "changed_elsewhere").as_bool() == .Some(true)
+        assert s.scene is .Some(scene) && scene.stage.anchors.len() == 2
+        let stale = try { run(mut s, "edit", js("{\"rev\":\"0\",\"changes\":[{\"do\":\"drop\",\"kind\":\"anchor\",\"id\":\"y\"}]}"))?; "" } catch { Fault { code, .. } => code }
+        assert stale == "stale"
+    }
+}
+
+test "snap finds the painted edge and through finds the middle of the road" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let _ = edit_with(mut s, "{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"snap\":8,\"outline\":[[295,56],[345,64],[336,108],[304,100]]},{\"do\":\"put\",\"kind\":\"path\",\"id\":\"b\",\"enter\":\"open\",\"leave\":\"open\",\"through\":[[20,90],[160,120]]}")?
+        assert s.scene.is_some()
+        if s.scene is .Some(scene) {
+            let b = bounds(scene.stage.layers[0].outline)
+            assert (b.x0 - 300.0).abs() < 1.6 && (b.x1 - 340.0).abs() < 1.6 && (b.y0 - 60.0).abs() < 1.6 && (b.y1 - 104.0).abs() < 1.6
+            assert (along(scene.stage.paths[1].points, 70.0).y - 105.0).abs() < 7.0
+        }
+    }
+}
+
+test "stops can be exact, points replaced, edges soft, narrow falls move, and the largest unit counts" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let _ = edit_with(mut s, "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"b\",\"enter\":\"open\",\"leave\":\"open\",\"exact\":true,\"through\":[[20,105],[90,94],[160,105]]},{\"do\":\"put\",\"kind\":\"fall\",\"id\":\"f\",\"points\":[[205,20],[205,60]],\"width\":12},{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"only\":[0,1],\"outline\":[[302,62],[320,58],[338,62]],\"soft\":6}")?
+        assert s.scene.is_some()
+        if s.scene is .Some(scene) {
+            assert nearest(scene.stage.paths[1].points, pt(90.0, 94.0)).d < 0.5
+            assert scene.stage.layers[0].outline.len() == 5
+            assert scene.cuts[0].cover(pt(302.0, 90.0)) < 0.5 && scene.cuts[0].cover(pt(320.0, 85.0)) > 0.95
+            assert scene.flow is .Some(f) && f.lane(f.veil, pt(205.0, 40.0)) > 0.6
+        }
+        let crew: str = "{\"sheet\":\"a.png\",\"cell\":16,\"foot\":0.9,\"units\":[{\"id\":\"big\",\"row\":0,\"size\":90,\"speed\":20}]}"
+        std.sys.Fs.write("/w/c.json", std.bytes.of_str(crew))?
+        let out = edit_with(mut s, "{\"do\":\"set\",\"cast\":\"c.json\"},{\"do\":\"put\",\"kind\":\"path\",\"id\":\"a\",\"points\":[[-20,96],[280,96],[360,114],[420,114]]},{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"outline\":[[296,20],[340,20],[340,70],[296,70]],\"base\":[[296,105],[340,105]]}")?
+
+        assert has_code(at(out, "new_faults"), "wrong_order")
+    }
+}
+
+test "the MCP server answers with the picture itself and names its mistakes" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let listed = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null
+        assert at(at(listed, "result"), "tools").len() == tools().len()
+        let shot = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{\"units\":true}}}")) ?? .Null
+        let blocks = at(at(shot, "result"), "content")
+        assert blocks.len() == 2 && word(blocks.at(1) ?? .Null, "mimeType") == "image/jpeg"
+        let bad = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"look\",\"arguments\":{\"bux\":1}}}")) ?? .Null
+        assert at(at(bad, "result"), "isError").as_bool() == .Some(true) && bad.encode().contains("unknown argument")
+        assert respond(mut s, js("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).is_none()
+    }
+}
+
+test "a fall runs down without a pause, and a rock in it stays still" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let img = read_image("/w/a.png")?
+        for y in 0..80 {
+            for x in 182..228 {
+                let o = (y * 400 + x) * 4
+                let rock = x >= 206 && x < 222 && y >= 24 && y < 50
+                let pale: u8 = if (x * 7 + y / 9 * 13) % 5 == 0 { 60 } else { 0 }
+                let c: [u8; 3] = if rock { [150, 90, 30] } else { [32 + pale, 128 + pale, 192 + pale / 2] }
+                for k in 0..3 { img.pixels[o + k] = c[k] }
+            }
+        }
+        std.sys.Fs.write("/w/a.png", (try image.png_encode(img)).ok() ?? [])?
+        let _ = run(mut s, "open", js("{\"stage\":\"/w/s.json\"}"))?
+        let _ = edit_with(mut s, "{\"do\":\"put\",\"kind\":\"fall\",\"id\":\"f\",\"points\":[[205,8],[205,72]],\"width\":40}")?
+        assert s.scene is .Some(_)
+        if s.scene is .Some(scene) {
+            assert scene.flow is .Some(_)
+            if scene.flow is .Some(f) {
+                let art = scene.paint()
+                assert f.slide(art, pt(214.0, 38.0), 1.0).is_none()
+                // What passes a point shows up a little lower a moment later, and not higher.
+                let lower = 0.0f64
+                let higher = 0.0f64
+                for y in 58..66 {
+                    for x in 190..220 {
+                        let at = pt(x.to_f64(), y.to_f64())
+                        let step = f.lane(f.down, pt(at.x, at.y + 4.0)) - f.lane(f.down, at)
+                        assert step > 0.0
+                        let now = (f.slide(art, at, 1.0) ?? (rgb(0), 0.0)).0
+                        lower += now.gap((f.slide(art, pt(at.x, at.y + 4.0), 1.0 + step / PACE) ?? (rgb(0), 0.0)).0)
+                        higher += now.gap((f.slide(art, pt(at.x, at.y - 4.0), 1.0 + step / PACE) ?? (rgb(0), 0.0)).0)
+                    }
+                }
+                assert lower * 2.0 < higher
+            }
+        }
+    }
+}
+
+test "exports refuse faults and write what a game needs" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let out = run(mut s, "export", js("{\"to\":\"plain\",\"out\":\"/w/out\"}"))?.data
+        assert at(out, "files").len() == 6
+        for f in items(at(out, "files")) { assert std.sys.Fs.exists(std.path.join("/w/out", f.as_str() ?? ""))? }
+        let _ = edit_with(mut s, "{\"do\":\"drop\",\"kind\":\"deck\",\"id\":\"bridge\"}")?
+        let code = try { run(mut s, "export", js("{\"to\":\"plain\",\"out\":\"/w/out\"}"))?; "" } catch { Fault { code, .. } => code }
+        assert code == "has_errors"
+    }
+}
+
+priv fn code_of(mut s: Session, name: str, args: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try { run(mut s, name, js(args))?; "" } catch { Fault { code, .. } => code }
+}
+
+test "a refused edit hides no faults, and a failed one changes nothing" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let _ = edit_with(mut s, "{\"do\":\"drop\",\"kind\":\"deck\",\"id\":\"bridge\"}")?
+        assert code_of(mut s, "edit", "{\"changes\":[{\"do\":\"drop\",\"kind\":\"site\",\"id\":\"nope\"}]}") == "no_item"
+        assert has_code(at(run(mut s, "check", js("{}"))?.data, "faults"), "bridge_gap")
+        assert code_of(mut s, "export", "{\"to\":\"plain\",\"out\":\"/w/out\"}") == "has_errors"
+        // A history that cannot be written: the stage stays as it was.
+        let before = std.sys.Fs.read_text("/w/s.json")?
+        std.sys.Fs.remove_tree("/w/.diorama/s.json.history")?
+        std.sys.Fs.make_dir_all("/w/.diorama/s.json.history/x")?
+        assert code_of(mut s, "edit", "{\"changes\":[{\"do\":\"drop\",\"kind\":\"site\",\"id\":\"1\"}]}") == "no_write"
+        assert std.sys.Fs.read_text("/w/s.json")? == before
+    }
+}
+
+test "stages with one stem keep their own history, and text survives saving" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        std.sys.Fs.write("/w/s.bak", std.sys.Fs.read("/w/s.json")?)?
+        assert code_of(mut s, "undo", "{\"stage\":\"/w/s.bak\"}") == "no_history"
+        let said = "say \"x\":y,\"z\""
+        let change = obj().put("do", text("put")).put("kind", text("anchor")).put("id", text("n")).put("at", pt(9.0, 9.0).json()).put("note", text(said)).done()
+        let _ = run(mut s, "edit", obj().put("stage", text("/w/s.json")).put("changes", list([change])).done())?
+        let saved = js(std.sys.Fs.read_text("/w/s.json")?)
+        assert word(at(saved, "anchors").at(0) ?? .Null, "note") == said
+        assert code_of(mut s, "edit", "{\"changes\":[{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"/../../x\",\"outline\":[[0,0],[9,0],[9,9]]}]}") == "bad_stage"
+    }
+}
+
+test "pools without a stream, bad cast cells and a new painting are noticed" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let _ = run(mut s, "open", js("{\"stage\":\"/w/p.json\",\"image\":\"/w/a.png\",\"size\":[400,200],\"unit\":[16,24]}"))?
+        let out = edit_with(mut s, "{\"do\":\"put\",\"kind\":\"pool\",\"id\":\"pond\",\"outline\":[[20,20],[60,20],[60,60],[20,60]]}")?
+        assert has_code(at(out, "new_faults"), "no_current")
+        std.sys.Fs.write("/w/c.json", std.bytes.of_str("{\"sheet\":\"a.png\",\"cell\":16,\"units\":[{\"id\":\"u\",\"row\":0}],\"pad\":{\"id\":\"pad\",\"row\":99}}"))?
+        assert code_of(mut s, "edit", "{\"changes\":[{\"do\":\"set\",\"cast\":\"c.json\"}]}") == "bad_cast"
+        std.sys.Fs.write("/w/a.png", std.bytes.of_str("not a picture"))?
+        assert code_of(mut s, "open", "{\"stage\":\"/w/p.json\"}") == "bad_image"
+    }
+}
+
+test "short routes keep both ends, soft is in units, and one chosen unit fills the road" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = ready()?
+        let _ = edit_with(mut s, "{\"do\":\"put\",\"kind\":\"path\",\"id\":\"b\",\"enter\":\"open\",\"leave\":\"open\",\"through\":[[40.5,104.5],[43,106]]},{\"do\":\"put\",\"kind\":\"layer\",\"id\":\"wall\",\"soft\":6}")?
+        assert s.scene.is_some()
+        if s.scene is .Some(scene) {
+            assert scene.stage.paths[1].points.len() == 2
+            assert (scene.cuts[0].cover(pt(303.0, 82.0)) - 0.5).abs() < 0.1 && scene.cuts[0].cover(pt(307.0, 82.0)) > 0.99
+            let all = crowd(scene, 0.0, .None).len()
+            assert crowd(scene, 0.0, .Some(0)).len() == all && all > 0
+        }
+    }
+}

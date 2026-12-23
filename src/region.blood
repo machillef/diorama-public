@@ -1,0 +1,251 @@
+/// Areas grown from the painting's own colours: where feet may stand, and where water runs.
+namespace diorama
+
+/// The painting in Lab, softened, at one cell per two stage units.
+pub struct Soft { pub w: u64, pub h: u64, pub px: Vec<f32> }
+
+pub fn soften(a: Art, size: Pt) -> Soft needs { std.tasks.Tasks } {
+    let w = (size.x / 2.0).ceil().to_u64()
+    let h = (size.y / 2.0).ceil().to_u64()
+    let px: Vec<f32> = Vec.filled(w * h * 3, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut px.view_of_mut(), w * 3) { (row: u64, mut line: [f32]) -> () =>
+        for x in 0..w {
+            let c = a.mean(x.to_f64() * 2.0 + 1.0, row.to_f64() * 2.0 + 1.0, 2.0)
+            line[x * 3] = c.r.to_f32()
+            line[x * 3 + 1] = c.g.to_f32()
+            line[x * 3 + 2] = c.b.to_f32()
+        }
+    }
+    blur(mut px, w, h, 3, 1.4)
+    std.tasks.par_for_chunks_mut<f32>(mut px.view_of_mut(), w * 3) { (_row: u64, mut line: [f32]) -> () =>
+        for x in 0..w {
+            let c = Rgb { r: line[x * 3].to_f64(), g: line[x * 3 + 1].to_f64(), b: line[x * 3 + 2].to_f64() }.lab()
+            line[x * 3] = c.r.to_f32()
+            line[x * 3 + 1] = c.g.to_f32()
+            line[x * 3 + 2] = c.b.to_f32()
+        }
+    }
+    Soft { w, h, px }
+}
+
+@inline
+pub fn Soft.cell(s: Soft, i: u64) -> Rgb {
+    Rgb { r: s.px[i * 3].to_f64(), g: s.px[i * 3 + 1].to_f64(), b: s.px[i * 3 + 2].to_f64() }
+}
+pub fn Soft.index(s: Soft, p: Pt) -> u64 {
+    let x = std.num.min((p.x / 2.0).max(0.0).to_u64(), s.w - 1)
+    let y = std.num.min((p.y / 2.0).max(0.0).to_u64(), s.h - 1)
+    y * s.w + x
+}
+
+/// Visit the four neighbours of cell `i` in a `w` by `h` grid.
+@inline
+priv fn around(i: u64, w: u64, h: u64) -> [u64; 4] {
+    let x = i % w
+    let y = i / w
+    [if x > 0 { i - 1 } else { i }, if x + 1 < w { i + 1 } else { i }, if y > 0 { i - w } else { i }, if y + 1 < h { i + w } else { i }]
+}
+
+/// Everything joined to a seed whose colour stays within `spread` of some seed, plus the added
+/// patches, minus the cut ones. Pebbles and other small islands inside are filled.
+pub fn grow(s: Soft, r: Region, size: Pt, islands: u64) -> Mask {
+    let m = Mask.new(size, 0.5)
+    let wall = Mask.new(size, 0.5)
+    if r.within.len() > 0 {
+        for c in mut wall.px { c = 255u8 }
+        for area in r.within { wall.polygon(area.outline, true) }
+    }
+    for patch in r.cut { wall.polygon(patch.outline, false) }
+    let inks = [s.cell(s.index(p)) for p in r.seeds]
+    let todo: Vec<u64> = []
+    for p in r.seeds {
+        let i = s.index(p)
+        if wall.px[i] < 128 && m.px[i] == 0 { m.px[i] = 255; todo.push(i) }
+    }
+    while (try todo.pop()).ok() is .Some(i) {
+        for n in around(i, s.w, s.h) {
+            if m.px[n] != 0 || wall.px[n] > 127 { continue }
+            let c = s.cell(n)
+            if (for ink in inks { if c.gap(ink) < r.spread { break true } } else { false }) {
+                m.px[n] = 255
+                todo.push(n)
+            }
+        }
+    }
+    fill_islands(mut m, islands)
+    for patch in r.add { m.polygon(patch.outline, false) }
+    for patch in r.cut { m.polygon(patch.outline, true) }
+    m
+}
+
+priv fn fill_islands(mut m: Mask, most: u64) {
+    let seen: Vec<bool> = [v != 0 for v in m.px]
+    for from in 0..m.px.len() {
+        if seen[from] { continue }
+        let island: Vec<u64> = [from]
+        seen[from] = true
+        let k: u64 = 0
+        while k < island.len() {
+            for n in around(island[k], m.w, m.h) {
+                if !seen[n] { seen[n] = true; island.push(n) }
+            }
+            k += 1
+        }
+        if island.len() <= most { for i in island { m.px[i] = 255 } }
+    }
+}
+
+/// How far every covered cell is from the edge of the mask, in stage units.
+pub fn clearance(m: Mask) -> Vec<f32> {
+    let far = 1.0e6f32
+    let d: Vec<f32> = [if v > 127 { far } else { 0.0f32 } for v in m.px]
+    let step = (1.0 / m.scale).to_f32()
+    let slant = step * 1.4142f32
+    let w = m.w
+    for y in 0..m.h {
+        for x in 0..w {
+            let i = y * w + x
+            if d[i] == 0.0f32 { continue }
+            let best = d[i]
+            if x > 0 { best = best.min(d[i - 1] + step) }
+            if y > 0 {
+                best = best.min(d[i - w] + step)
+                if x > 0 { best = best.min(d[i - w - 1] + slant) }
+                if x + 1 < w { best = best.min(d[i - w + 1] + slant) }
+            }
+            d[i] = best
+        }
+    }
+    for back in 0..m.h {
+        let y = m.h - 1 - back
+        for left in 0..w {
+            let x = w - 1 - left
+            let i = y * w + x
+            if d[i] == 0.0f32 { continue }
+            let best = d[i]
+            if x + 1 < w { best = best.min(d[i + 1] + step) }
+            if y + 1 < m.h {
+                best = best.min(d[i + w] + step)
+                if x + 1 < w { best = best.min(d[i + w + 1] + slant) }
+                if x > 0 { best = best.min(d[i + w - 1] + slant) }
+            }
+            d[i] = best
+        }
+    }
+    d
+}
+
+/// The middle of the ground through every stop in turn. It crosses gaps only when it must.
+pub fn route(ground: Mask, stops: [Pt], exact: bool) -> Vec<Pt> {
+    let room = clearance(ground)
+    // A stop only says which way to go: use the roomiest place near it, so the road does not bend for it.
+    let via = stops.to_vec()
+    if !exact {
+        for i in 1..stops.len() - 1 {
+            let best: f64 = -1.0
+            for dy in 0..13 {
+                for dx in 0..13 {
+                    let q = pt(stops[i].x + dx.to_f64() * 2.0 - 12.0, stops[i].y + dy.to_f64() * 2.0 - 12.0)
+                    if q.x < 0.0 || q.y < 0.0 || q.x >= (ground.w * 2).to_f64() || q.y >= (ground.h * 2).to_f64() { continue }
+                    let score = room[(q.y / 2.0).to_u64() * ground.w + (q.x / 2.0).to_u64()].to_f64() - q.dist(stops[i]) * 0.05
+                    if score > best { best = score; via[i] = q }
+                }
+            }
+        }
+    }
+    let w = ground.w / 2
+    let h = ground.h / 2
+    // The best room in reach of each coarse cell, so a road never pays for being wide.
+    let price: Vec<u32> = Vec.filled(w * h, 0u32)
+    for y in 0..h {
+        for x in 0..w {
+            let r = room[(y * 2) * ground.w + x * 2].to_f64()
+            price[y * w + x] = if r <= 0.0 { 600u32 } else { (10.0 + 1600.0 / ((r + 4.0) * (r + 4.0)) * 10.0).to_u32() }
+        }
+    }
+    let raw: Vec<Pt> = []
+    let marks: Vec<u64> = []
+    for leg in 1..via.len() {
+        marks.push(raw.len())
+        let from = coarse(via[leg - 1], w, h)
+        let goal = coarse(via[leg], w, h)
+        let cost: Vec<u32> = Vec.filled(w * h, std.u32.MAX)
+        let back: Vec<u32> = Vec.filled(w * h, 0u32)
+        // Dial's buckets: every step costs less than their number.
+        let ring: Vec<Vec<u32>> = [[] for _ in 0..1024]
+        cost[goal] = 0
+        ring[0].push(goal.to_u32())
+        let now: u32 = 0
+        let idle: u64 = 0
+        while idle < 1024 && cost[from] > now {
+            let slot = (now % 1024).to_u64()
+            if ring[slot].len() == 0 { now += 1; idle += 1; continue }
+            idle = 0
+            let batch = std.mem.take(mut ring[slot])
+            for cell in batch {
+                let i = cell.to_u64()
+                if cost[i] != now { continue }
+                let x = i % w
+                let y = i / w
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        if (dx == 1 && dy == 1) || x + dx < 1 || y + dy < 1 || x + dx > w || y + dy > h { continue }
+                        let n = (y + dy - 1) * w + x + dx - 1
+                        let step = if dx == 1 || dy == 1 { price[n] } else { price[n] * 14 / 10 }
+                        let sum = now + step
+                        if sum < cost[n] {
+                            cost[n] = sum
+                            back[n] = cell
+                            ring[(sum % 1024).to_u64()].push(n.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+        let i = from
+        // Stops within one cell still need a point each.
+        if from == goal { raw.push(via[leg - 1]) }
+        while i != goal {
+            raw.push(pt((i % w).to_f64() * 4.0 + 2.0, (i / w).to_f64() * 4.0 + 2.0))
+            i = back[i].to_u64()
+        }
+    }
+    raw.push(via[via.len() - 1])
+    marks.push(raw.len() - 1)
+    raw[0] = via[0]
+    // Average out the grid, then keep a node about every 45 units.
+    let smooth: Vec<Pt> = []
+    let n = raw.len()
+    for i in 0..n {
+        let reach = std.num.min(std.num.min(i, n - 1 - i), 9)
+        let sum = pt(0.0, 0.0)
+        for j in i - reach..=i + reach { sum = pt(sum.x + raw[j].x, sum.y + raw[j].y) }
+        let k = (2 * reach + 1).to_f64()
+        smooth.push(pt(sum.x / k, sum.y / k))
+    }
+    if exact {
+        // Bend the line back onto each stop, and ease the bend out on both sides.
+        for k in 1..marks.len() - 1 {
+            let m = marks[k]
+            let off = pt(via[k].x - smooth[m].x, via[k].y - smooth[m].y)
+            for i in (if m > 12 { m - 12 } else { 0 })..std.num.min(m + 13, n) {
+                let far = if i > m { i - m } else { m - i }
+                let share = 0.5 + 0.5 * (far.to_f64() * 3.14159265 / 13.0).cos()
+                smooth[i] = pt(smooth[i].x + off.x * share, smooth[i].y + off.y * share)
+            }
+        }
+        for k in 0..marks.len() { smooth[marks[k]] = via[k] }
+    } else { marks = [0, n - 1] }
+    let even: Vec<Pt> = [smooth[0].neat()]
+    for k in 1..marks.len() {
+        let part = smooth[marks[k - 1]..marks[k] + 1].to_vec()
+        let total = length(part)
+        if total <= 0.0 { continue }
+        let parts = (total / 45.0).round().max(1.0).to_u64()
+        for i in 1..=parts { even.push(along(part, total * i.to_f64() / parts.to_f64()).neat()) }
+    }
+    simplify(even, 0.8)
+}
+priv fn coarse(p: Pt, w: u64, h: u64) -> u64 {
+    std.num.min((p.y / 4.0).max(0.0).to_u64(), h - 1) * w + std.num.min((p.x / 4.0).max(0.0).to_u64(), w - 1)
+}

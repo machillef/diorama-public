@@ -1,0 +1,251 @@
+/// Stages written out for a game. Each target is one function here.
+namespace diorama
+
+priv fn png(path: str, img: image.Image) needs { std.sys.Fs } fails { Fault } {
+    let bytes = try { image.png_encode(img)? } catch { _ => fail Fault { code: "bad_image", says: "cannot encode $path" } }
+    save(path, bytes)?
+}
+priv fn blank(w: u64, h: u64) -> image.Image { image.Image { w: w.to_u32(), h: h.to_u32(), pixels: Vec.filled(w * h * 4, 0u8) } }
+
+/// The painting cut to one layer, at the painting's own resolution. Hidden pixels keep their colour.
+priv fn cutout(s: Scene, i: u64, box: Box) -> image.Image {
+    let art = s.paint()
+    let img = blank(std.num.max((box.w() * art.sx).round().to_u64(), 1), std.num.max((box.h() * art.sy).round().to_u64(), 1))
+    let w = img.w.to_u64()
+    for y in 0..img.h.to_u64() {
+        for x in 0..w {
+            let p = pt(box.x0 + (x.to_f64() + 0.5) / art.sx, box.y0 + (y.to_f64() + 0.5) / art.sy)
+            let c = art.sample(p.x, p.y)
+            let o = (y * w + x) * 4
+            img.pixels[o] = c.r.round().to_u8()
+            img.pixels[o + 1] = c.g.round().to_u8()
+            img.pixels[o + 2] = c.b.round().to_u8()
+            img.pixels[o + 3] = (s.cuts[i].cover(p) * 255.0).round().to_u8()
+        }
+    }
+    img
+}
+
+/// Four 640 x 360 panels side by side, all that `WATER_SHADER` needs besides the painting:
+/// 1. R the travel in stage units over 64, G and B the direction, A above 15 how much of it is falling.
+/// 2. The water's colour without its brush marks.
+/// 3. On falls, R the place across, G the streak row plus 32, B the number of the fall times 40.
+/// 4. The streaks, 96 x 257 for each of six falls. Below them the colours they stand for, and the mean of those.
+priv const PANEL: (u64, u64) = (640, 360)
+priv fn byte(v: f64) -> u8 { v.clamp(0.0, 255.0).round().to_u8() }
+priv fn water_sheet(f: Flow, size: Pt) -> image.Image {
+    let (w, h) = PANEL
+    let img = blank(w * 4, h)
+    let wide = w * 4
+    for y in 0..h {
+        for x in 0..w {
+            let p = pt((x.to_f64() + 0.5) * size.x / w.to_f64(), (y.to_f64() + 0.5) * size.y / h.to_f64())
+            let calm = f.calm(p)
+            let (own, across, down) = f.place(p)
+            let bands: [[f64; 4]; 3] = [
+                [f.lane(f.travel, p) / 64.0 * 255.0, f.lane(f.dx, p) * 127.5 + 127.5, f.lane(f.dy, p) * 127.5 + 127.5, 15.0 + f.lane(f.veil, p) * 240.0],
+                [encoded(calm.r), encoded(calm.g), encoded(calm.b), 255.0],
+                [across * 255.0, (down + 32.0) * 255.0 / 256.0, own.to_f64() * 40.0, 255.0],
+            ]
+            for part in 0..3 { for k in 0..4 { img.pixels[(y * wide + part * w + x) * 4 + k] = byte(bands[part][k]) } }
+            let o = (y * wide + 3 * w + x) * 4
+            img.pixels[o + 3] = 255
+            if x / COLS >= f.streaks.len() { continue }
+            let comb = f.streaks[x / COLS]
+            let ink = if y <= ROWS { comb.ink[y % ROWS * COLS + x % COLS].to_f64() * 255.0 } else { 0.0 }
+            let patch = if y <= ROWS { Rgb { r: ink, g: ink, b: ink } } else {
+                let c = if y < 310 { comb.tones[x % COLS] } else { comb.mean }
+                Rgb { r: encoded(c.r), g: encoded(c.g), b: encoded(c.b) }
+            }
+            img.pixels[o] = byte(patch.r)
+            img.pixels[o + 1] = byte(patch.g)
+            img.pixels[o + 2] = byte(patch.b)
+        }
+    }
+    img
+}
+
+/// Moving water for a game: the same sums as `Flow.slide`.
+const WATER_SHADER: str = "// Written by Diorama. The body of a pixel shader, or of an Unreal custom node, that draws moving water over the still painting.
+// Inputs: PanelUV from 0 to 1 over the painting. Board, the painting, read as light (sRGB). Flow, water.png, read as plain
+// numbers, bilinear, without mipmaps. Time in seconds. Panel and Panels, the row of this stage and the number of rows when
+// several water.png are stacked in one texture, else 0 and 1. Returns the encoded colour and how much of it to blend in.
+#define PANEL_UV(part, x, y) float2((clamp(x,.5,639.5)+640*(part))/2560,(clamp(y,.5,359.5)/360+Panel)/Panels)
+#define SHEET(part, uv) Texture2DSampleLevel(Flow,FlowSampler,PANEL_UV(part,(uv).x*640,(uv).y*360),0)
+#define LIGHT(c) pow(max((c)+.055,.0001)/1.055,2.4)
+float2 size = float2(@SIZE@), px = PanelUV*size;
+float lod = log2(max(1,@TEXELS@*size.x*abs(ddx(PanelUV.x))));
+float4 map = SHEET(0,PanelUV);
+float travel = 64*map.r, veil = saturate(map.a*1.0625-.0625);
+[branch] if (travel < .5 && veil < .004) return float4(0,0,0,0);
+float3 calm = LIGHT(SHEET(1,PanelUV).rgb), sum = 0;
+float level = saturate(travel/6)*(1-veil);
+[branch] if (level > 0) {
+    // Only the brush marks travel, in two passes over the still base. Bright marks hold on longer, so foam changes
+    // over fleck by fleck and is not seen twice.
+    float ease = .35*sin(.021*px.x+.013*px.y)+.35*sin(.029*px.y-.011*px.x), open = saturate(travel/20);
+    float4 marks = 0;
+    for (int k = 0; k < 2; k++) {
+        float t = frac(.45*Time+ease+.5*k);
+        float2 run = travel*(t-.5)/size;
+        // The heading half way there keeps long runs true to the bends.
+        float2 from = PanelUV-(SHEET(0,PanelUV-(map.gb*2-1)*.5*run).gb*2-1)*run;
+        float3 mark = Texture2DSampleLevel(Board,BoardSampler,from,lod).rgb-LIGHT(SHEET(1,from).rgb);
+        float hold = pow(max((1-abs(2*t-1))*exp(4*open*clamp(dot(mark,1./3),-.15,.25)),.000001),1+1.5*open);
+        marks += float4(mark,1)*hold;
+    }
+    sum = level*(calm+marks.rgb/marks.a);
+}
+[branch] if (veil > .004) {
+    // Painted streaks in an endless band. Rows are closer together near the lip, so the water gathers speed.
+    // Only the cells of one fall blend, because two falls side by side have nothing in common.
+    float2 spot = PanelUV*float2(640,360)-.5, corner = floor(spot), part = spot-corner;
+    float own = SHEET(2,(floor(PanelUV*float2(640,360))+.5)/float2(640,360)).b;
+    float3 place = 0;
+    for (int c = 0; c < 4; c++) {
+        float2 side = float2(c%2,c/2), near = 1-abs(side-part);
+        float3 one = SHEET(2,(corner+side+.5)/float2(640,360)).rgb;
+        place += abs(one.b-own) < .05 ? float3(one.rg,1)*(near.x*near.y+.000001) : 0;
+    }
+    place.xy *= 255/place.z;
+    float column = 96*floor(own*255/40+.5), row = 256*frac((place.y*256/255-32-@PACE@*Time)/256);
+    float ink = Texture2DSampleLevel(Flow,FlowSampler,PANEL_UV(3,column+clamp(place.x/255*96,.5,95.5),row+.5),0).r;
+    float3 tone = LIGHT(Texture2DSampleLevel(Flow,FlowSampler,PANEL_UV(3,column+.5+95*ink,285.5),0).rgb);
+    float3 mean = LIGHT(Texture2DSampleLevel(Flow,FlowSampler,PANEL_UV(3,column+48,335.5),0).rgb);
+    sum += veil*max(tone+.4*(calm-mean),0);
+}
+float3 rgb = saturate(sum/(level+veil));
+rgb = lerp(1.055*pow(max(rgb,.0031308),1/2.4)-.055,12.92*rgb,step(rgb,.0031308));
+return float4(rgb,level+veil);
+"
+priv fn write_water(s: Scene, f: Flow, dir: str, mut notes: Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let size = s.stage.size
+    png(std.path.join(dir, "water.png"), water_sheet(f, size))?
+    save(std.path.join(dir, "water.hlsl"), WATER_SHADER.replace("@SIZE@", "${brief(size.x)},${brief(size.y)}").replace("@TEXELS@", brief(s.paint().sx)).replace("@PACE@", brief(PACE)))?
+    if s.stage.falls.len() > 6 { notes.push("water.png holds six falls. The other ${s.stage.falls.len() - 6} stand still.") }
+}
+
+priv fn export(s: Scene, findings: [Finding], args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fault } {
+    for f in findings {
+        if f.level == "error" && !truth(args, "force") { fail Fault { code: "has_errors", says: "check finds errors, the first: ${f.item}: ${f.says}", hint: "Fix them, or export with force." } }
+    }
+    let to = word(args, "to")
+    let dir = word(args, "out")
+    let (files, notes) = if to == "plain" { plain_export(s, dir)? } else if to == "hollow-earth" { hollow_earth(s, dir)? }
+        else { fail Fault { code: "bad_argument", says: "export: unknown target \"$to\"", hint: "Targets: hollow-earth, plain." } }
+    let bare = [x.id.clone() for x in s.stage.sites if x.stand.is_none()]
+    if bare.len() > 0 { notes.push("These sites have no stand, so the game must choose where their defenders wait: ${std.text.join(bare, ", ")}.") }
+    for f in findings { if f.level == "warning" { notes.push("Open warning: ${f.item}: ${f.says}") } }
+    Reply { data: obj().put("out", text(dir)).put("files", list([text(f) for f in files])).put("notes", list([text(n) for n in notes])).done(), picture: .None }
+}
+
+priv fn order_word(k: Kind) -> str { match k { .Occluder => "occluder", .Front => "front", .Back => "back" } }
+
+priv fn plain_export(s: Scene, dir: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let st = s.stage
+    let files: Vec<str> = ["stage.json", "ground.png"]
+    let notes: Vec<str> = ["A unit with its feet at y is behind an occluder when y is above the base line at its x. Front layers always cover units."]
+    let layers: Vec<std.json.Value> = []
+    for i in 0..st.layers.len() {
+        let l = st.layers[i]
+        let b = bounds(l.outline)
+        let box = clamp_box(b.grow(2.0), st.size)
+        let file = "layer-${l.id}.png"
+        png(std.path.join(dir, file), cutout(s, i, box))?
+        files.push(file.clone())
+        layers.push(obj().put("id", text(l.id)).put("order", text(order_word(l.kind))).put("file", text(file)).put("box", box.json())
+            .put("base", points(l.base)).put("depth", if l.depth is .Some(d) { exact(d) } else { .Null }).done())
+    }
+    let mask = blank(s.ground.w, s.ground.h)
+    for i in 0..s.ground.px.len() { for k in 0..3 { mask.pixels[i * 4 + k] = s.ground.px[i] }; mask.pixels[i * 4 + 3] = 255 }
+    png(std.path.join(dir, "ground.png"), mask)?
+    let source = if st.detail != "" { st.detail.clone() } else { st.image.clone() }
+    let painting = "painting.${tail_of(source, ".")}"
+    let bytes = try { std.sys.Fs.read(std.path.join(s.dir, source))? } catch { std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $source" } }
+    save(std.path.join(dir, painting), bytes)?
+    files.push(painting.clone())
+    let out = obj().put("diorama_plain", count(1)).put("name", text(st.name)).put("painting", text(painting)).put("size", st.size.json()).put("unit", st.unit.json()).put("pitch", exact(st.pitch))
+        .put("paths", list([obj().put("id", text(p.id)).put("width", num(p.width)).put("enter", text(p.enter)).put("leave", text(p.leave)).put("length", num(length(p.points))).put("points", points(p.points)).done() for p in st.paths]))
+        .put("sites", list([obj().put("id", text(x.id)).put("at", x.at.json()).put("size", x.size.json()).put("stand", if x.stand is .Some(p) { p.json() } else { .Null }).done() for x in st.sites]))
+        .put("layers", list(layers))
+        .put("anchors", list([obj().put("id", text(a.id)).put("at", a.at.json()).done() for a in st.anchors]))
+        .put("ground", obj().put("file", text("ground.png")).put("pixels_per_unit", exact(s.ground.scale)).done())
+    if s.flow is .Some(f) {
+        write_water(s, f, dir, mut notes)?
+        for name in ["water.png", "water.hlsl"] { files.push(name.clone()) }
+        out = (move out).put("water", obj().put("sheet", text("water.png")).put("shader", text("water.hlsl")).done())
+    }
+    save(std.path.join(dir, "stage.json"), pretty((move out).done()))?
+    (files, notes)
+}
+
+/// The game's pads hang from a point 10 pixels below their middle.
+priv const PAD_DROP: f64 = 10.0
+
+priv fn brief(v: f64) -> str { num(v).encode() }
+priv fn cpp(p: Pt) -> str { "{${brief(p.x)},${brief(p.y)}}" }
+
+/// Snippets and pictures in the shapes that Defense.h, Presentation.h, Field.inl and Art/atlas.py use.
+priv fn hollow_earth(s: Scene, dir: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { Fault } {
+    let st = s.stage
+    let notes: Vec<str> = []
+    if st.size.x != 1920.0 || st.size.y != 1080.0 { fail Fault { code: "bad_size", says: "Hollow Earth stages are 1920 x 1080 units, this one is ${st.size.x} x ${st.size.y}", hint: "Start the stage with \"size\": [1920, 1080]." } }
+    if st.paths.len() != 2 { notes.push("The game expects 2 roads. This stage has ${st.paths.len()}.") }
+    if st.sites.len() != 7 { notes.push("The game expects 7 sites. This stage has ${st.sites.len()}.") }
+    let word: str = ""
+    for i in 0..st.name.len() { let c = st.name.byte(i); if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { word.push(st.name[i..i + 1]) } }
+    let out = "// Written by Diorama from ${st.name}, revision ${s.rev}.\n\n// Defense.h: the roads, in the painting's 1920 x 1080 pixels.\ninline const Road ${word}Roads[]={\n"
+    let roads: Vec<Vec<Pt>> = [p.points.clone() for p in st.paths]
+    // The game treats the last five nodes of both roads as one shared approach.
+    if roads.len() == 2 && roads[0].len() > 5 && roads[1].len() > 5 {
+        let apart: f64 = 0.0
+        for k in 1..=5 { apart = apart.max(nearest(roads[0], roads[1][roads[1].len() - k]).d) }
+        if apart < 8.0 {
+            for k in 1..=5 { let n = roads[1].len(); roads[1][n - k] = roads[0][roads[0].len() - k] }
+        } else { notes.push("The last five nodes of both roads must be the same in the game. Here they are up to ${tenth(apart)} units apart. Give both paths the same last stops.") }
+    }
+    for i in 0..roads.len() {
+        let row: str = ""
+        out.push("    {{")
+        for k in 0..roads[i].len() {
+            let one = cpp(roads[i][k])
+            if row.len() + one.len() > 100 { out.push("$row\n      "); row = "" }
+            row.push(one)
+            if k + 1 < roads[i].len() { row.push(",") }
+        }
+        out.push("$row},12}${if i + 1 < st.paths.len() { "," } else { "" }}  // ${st.paths[i].id}\n")
+    }
+    let sites = [cpp(pt(x.at.x, x.at.y + PAD_DROP)) for x in st.sites]
+    out.push("};\n\n// Defense.h: the row in stages[]. Waves stay yours.\n    {${word}Roads,${word}Waves,10,0,12,\n        {{},${std.text.join(sites, ",")}}},\n")
+    if (for x in st.sites { if x.stand.is_some() { break true } } else { false }) { out.push("\n// Presentation.h, station(): where the defenders of a site stand.\n") }
+    for i in 0..st.sites.len() { if st.sites[i].stand is .Some(p) { out.push("        if(i==${i + 1})return ${cpp(p)};\n") } }
+    if st.anchors.len() > 0 { out.push("\n// Presentation.h, gateScene().\n") }
+    for a in st.anchors { out.push("//   ${a.id} ${cpp(a.at)}\n") }
+
+    let files: Vec<str> = ["stage.h"]
+    let tiles = "# Written by Diorama. Outlines for the boards' occluder tiles in Art/atlas.py.\n(boards['$word'],\n"
+    let used: u64 = 0
+    for i in 0..st.layers.len() {
+        let l = st.layers[i]
+        if l.kind is .Back { continue }
+        let b = clamp_box(bounds(l.outline), st.size)
+        used += 1
+        if b.w() > 200.0 || b.h() > 240.0 { notes.push("Layer ${l.id} is ${b.w()} x ${b.h()}. The game's occluder tiles hold 200 x 240, so its atlas cell must grow or the layer be split.") }
+        if l.kind is .Occluder { notes.push("Layer ${l.id} sorts by its base line. The game draws occluder tiles over all units, so it needs a base-line test, or no path may pass in front of it.") }
+        tiles.push(" ((${b.x0.to_i64()},${b.y0.to_i64()},${b.x1.to_i64()},${b.y1.to_i64()}),  # ${l.id}\n  [${std.text.join(["(${brief(p.x)},${brief(p.y)})" for p in l.outline], ",")}]),\n")
+        let file = "occluder-${l.id}.png"
+        png(std.path.join(dir, file), cutout(s, i, b))?
+        files.push(file)
+    }
+    tiles.push("),\n")
+    if used > 2 { notes.push("The game has 2 occluder slots for each stage. This stage uses $used.") }
+    save(std.path.join(dir, "stage.h"), out)?
+    save(std.path.join(dir, "occluders.py.txt"), tiles)?
+    files.push("occluders.py.txt")
+    if s.flow is .Some(f) {
+        write_water(s, f, dir, mut notes)?
+        for name in ["water.png", "water.hlsl"] { files.push(name.clone()) }
+        notes.push("water.png is this stage's row of Art/WaterFlow.png, and water.hlsl is Art/PaintedWater.hlsl.")
+    }
+    (files, notes)
+}
