@@ -5,7 +5,7 @@ Personal experiment. No maintenance commitment. External pull requests and issue
 Diorama turns one painted 2D image into a layered 2.5D stage that game units can walk on: roads, build sites, things that cover units, and painted water that moves. It is written in [Blood](https://github.com/anomalyco/blood) and made for agents: every function is a command.
 
 ```
-blood build -o build/diorama --release     # Linux, Blood 0.0.20
+blood build -o build/diorama --release     # Linux, Blood 0.0.22
 ./build/diorama guide                      # how a stage works, step by step
 ./build/diorama                            # all commands
 blood test
